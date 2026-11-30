@@ -100,7 +100,7 @@ function render() {
 
   const cam = state.camera || {};
   const hud = [`<span><b>${state.fps ?? 0}</b> fps</span>`];
-  if (state.infer_ms) hud.push(`<span>AI <b>${state.infer_ms}</b> ms</span>`);
+  if (state.infer_ms && ["pose", "mirror", "detect"].includes(mode)) hud.push(`<span>AI <b>${state.ai_fps}</b> fps · <b>${state.infer_ms}</b> ms</span>`);
   if (cam.kind === "realsense") hud.push(`<span>📷 ${cam.name} + depth</span>`);
   else if (cam.kind) hud.push(`<span>📷 ${cam.kind === "test" ? "no camera" : cam.name}</span>`);
   $("hud").innerHTML = hud.join("");
@@ -285,10 +285,28 @@ function buildRobot(D, ghost = false) {
     ? new THREE.MeshBasicMaterial({ color: 0x76b900, transparent: true, opacity: 0.22, depthWrite: false })
     : new THREE.MeshStandardMaterial({ color: c, metalness: .25, roughness: .45, emissive: e ? c : 0x000000, emissiveIntensity: e });
   const body = mat(0xb9bcc6), accent = mat(0x76b900, 0.25), jointM = mat(0xa3268f, 0.2), dark = mat(0x3a3d46);
-  const R = { root: new THREE.Group(), arms: {} };
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, D.base_height, 32), body);
-  base.position.y = D.base_height / 2; R.root.add(base);
-  R.torso = new THREE.Group(); R.torso.position.y = D.base_height; R.root.add(R.torso);
+  const cyl = (r0, r1, len, m) => { const c = new THREE.Mesh(new THREE.CylinderGeometry(r0, r1, len, 20), m); c.position.y = -len / 2; return c; };
+  const ball = (r, m) => new THREE.Mesh(new THREE.SphereGeometry(r, 20, 14), m);
+  const R = { root: new THREE.Group(), arms: {}, legs: {}, hands: {} };
+
+  // pelvis + legs (legs hang from the root so turning the torso doesn't twist them)
+  const pelvis = new THREE.Mesh(new THREE.BoxGeometry(D.hip_width + 0.12, 0.12, 0.18), dark);
+  pelvis.position.y = D.base_height; R.root.add(pelvis);
+  for (const [side, s] of [["left", 1], ["right", -1]]) {
+    const L = {};
+    L.pitch = new THREE.Group(); L.pitch.position.set(s * D.hip_width / 2, D.base_height, 0); R.root.add(L.pitch);
+    L.pitch.add(ball(0.065, jointM));
+    L.roll = new THREE.Group(); L.pitch.add(L.roll);
+    L.roll.add(cyl(0.065, 0.055, D.thigh, body));
+    L.knee = new THREE.Group(); L.knee.position.y = -D.thigh; L.roll.add(L.knee);
+    L.knee.add(ball(0.058, jointM));
+    L.knee.add(cyl(0.05, 0.042, D.shin, accent));
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, D.foot), dark);
+    foot.position.set(0, -D.shin - 0.035, D.foot / 2 - 0.05); L.knee.add(foot);
+    R.legs[side] = { L, s };
+  }
+
+  R.torso = new THREE.Group(); R.torso.position.y = D.base_height + 0.06; R.root.add(R.torso);
   const chest = new THREE.Mesh(new THREE.BoxGeometry(D.shoulder_width - 0.08, D.torso_height, 0.22), body);
   chest.position.y = D.torso_height / 2; R.torso.add(chest);
   const logo = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.06, 0.01), accent);
@@ -301,38 +319,59 @@ function buildRobot(D, ghost = false) {
   head.position.y = D.head / 2; R.head.add(head);
   const visor = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.06, 0.02), ghost ? accent : mat(0x22d3ee, 1.2));
   visor.position.set(0, D.head * 0.58, 0.1); R.head.add(visor);
+
   for (const [side, s] of [["left", 1], ["right", -1]]) {
     const A = {};
     A.pitch = new THREE.Group(); A.pitch.position.set(s * D.shoulder_width / 2, D.torso_height - 0.04, 0); R.torso.add(A.pitch);
-    A.pitch.add(new THREE.Mesh(new THREE.SphereGeometry(0.07, 24, 16), jointM));
+    A.pitch.add(ball(0.07, jointM));
     A.roll = new THREE.Group(); A.pitch.add(A.roll);
     A.yaw = new THREE.Group(); A.roll.add(A.yaw);
-    const ua = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, D.upper_arm, 20), body);
-    ua.position.y = -D.upper_arm / 2; A.yaw.add(ua);
+    A.yaw.add(cyl(0.045, 0.05, D.upper_arm, body));
     A.elbow = new THREE.Group(); A.elbow.position.y = -D.upper_arm; A.yaw.add(A.elbow);
-    A.elbow.add(new THREE.Mesh(new THREE.SphereGeometry(0.055, 20, 14), jointM));
-    const fa = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.042, D.forearm, 20), accent);
-    fa.position.y = -D.forearm / 2; A.elbow.add(fa);
-    for (const f of [-1, 1]) {                       // two-finger gripper
-      const finger = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.08, 0.035), dark);
-      finger.position.set(f * 0.03, -D.forearm - 0.04, 0); A.elbow.add(finger);
+    A.elbow.add(ball(0.055, jointM));
+    A.elbow.add(cyl(0.035, 0.042, D.forearm, accent));
+    // hand: palm faces the body; four fingers in a row + a thumb on the front edge
+    const H = { fingers: {} };
+    const palm = new THREE.Mesh(new THREE.BoxGeometry(0.025, D.palm, 0.075), dark);
+    palm.position.y = -D.forearm - D.palm / 2; A.elbow.add(palm);
+    const fingerZ = { index: 0.027, middle: 0.009, ring: -0.009, pinky: -0.027 };
+    for (const f of ["thumb", "index", "middle", "ring", "pinky"]) {
+      const len = f === "thumb" ? D.finger * 0.8 : f === "pinky" ? D.finger * 0.8 : D.finger;
+      const prox = new THREE.Group(), dist = new THREE.Group();
+      if (f === "thumb") { prox.position.set(-s * 0.008, -D.forearm - D.palm * 0.35, 0.045); prox.rotation.x = 0.5; }
+      else prox.position.set(0, -D.forearm - D.palm, fingerZ[f]);
+      A.elbow.add(prox);
+      prox.add(cyl(0.008, 0.008, len * 0.55, dark));
+      dist.position.y = -len * 0.55; prox.add(dist);
+      dist.add(cyl(0.008, 0.007, len * 0.45, accent));
+      H.fingers[f] = { prox, dist, thumb: f === "thumb" };
     }
-    R.arms[side] = { A, s };
+    R.arms[side] = { A, s }; R.hands[side] = H;
   }
   return R;
 }
-// Must match station/pose.py arm_fk(): pitch about -x, roll about z (mirrored for the right arm), yaw about y, elbow about -x
+// Joint conventions must match station/pose.py (arm_fk / leg_ik) and station/robot.py (URDF)
 function pose(R, q) {
   if (!q) return;
-  R.torso.rotation.y = q.torso_yaw ?? 0;
-  R.neck.rotation.y = q.head_yaw ?? 0;
-  R.head.rotation.x = q.head_pitch ?? 0;
+  const g = (k) => q[k] ?? 0;
+  R.torso.rotation.y = g("torso_yaw");
+  R.neck.rotation.y = g("head_yaw");
+  R.head.rotation.x = g("head_pitch");
   for (const side of ["left", "right"]) {
     const { A, s } = R.arms[side];
-    A.pitch.rotation.x = -(q[`${side}_shoulder_pitch`] ?? 0);
-    A.roll.rotation.z = s * (q[`${side}_shoulder_roll`] ?? 0);
-    A.yaw.rotation.y = s * (q[`${side}_shoulder_yaw`] ?? 0);
-    A.elbow.rotation.x = -(q[`${side}_elbow`] ?? 0);
+    A.pitch.rotation.x = -g(`${side}_shoulder_pitch`);
+    A.roll.rotation.z = s * g(`${side}_shoulder_roll`);
+    A.yaw.rotation.y = s * g(`${side}_shoulder_yaw`);
+    A.elbow.rotation.x = -g(`${side}_elbow`);
+    const { L } = R.legs[side];
+    L.pitch.rotation.x = -g(`${side}_hip_pitch`);
+    L.roll.rotation.z = s * g(`${side}_hip_roll`);
+    L.knee.rotation.x = g(`${side}_knee`);
+    for (const [f, F] of Object.entries(R.hands[side].fingers)) {
+      const c = q[`${side}_${f}`] ?? 0.37;              // relaxed hand by default
+      if (F.thumb) { F.prox.rotation.z = -s * c * 0.6; F.dist.rotation.z = -s * c * 0.5; }
+      else { F.prox.rotation.z = -s * c * 0.6; F.dist.rotation.z = -s * c * 0.7; }   // curl into the palm
+    }
   }
 }
 let robot = null, ghost = null, shown = null;
@@ -343,9 +382,14 @@ function resizeRobot() {
   camera.aspect = r.width / r.height; camera.updateProjectionMatrix();
 }
 addEventListener("resize", resizeRobot);
-function lerpQ(target, a = 0.5) {
+// time-based easing between 30 Hz joint updates, so motion is smooth at any refresh rate
+let lastDraw = performance.now();
+function lerpQ(target) {
+  const now = performance.now(), dt = Math.min(0.1, (now - lastDraw) / 1000);
+  lastDraw = now;
+  const a = 1 - Math.exp(-dt * 16);
   shown = shown || { ...target };
-  for (const k in target) shown[k] += (target[k] - shown[k]) * a;
+  for (const k in target) shown[k] = (shown[k] ?? target[k]) + (target[k] - (shown[k] ?? target[k])) * a;
   return shown;
 }
 (function loop() {
@@ -363,7 +407,7 @@ function renderMirror() {
   const b = $("trackBadge");
   b.classList.toggle("ok", !!state.tracking);
   b.textContent = state.tracking
-    ? `Copying you · ${state.depth3d ? "3-D with RealSense depth" : "2-D (no depth)"}`
+    ? `Copying you · ${state.depth3d ? "3-D depth" : "2-D"}${state.hands_seen?.left || state.hands_seen?.right ? " · ✋ fingers" : ""}${state.legs ? " · 🦵 legs" : ""}`
     : (statusMsg("pose", "Pose model") || "Step in front of the camera and raise your arms");
   const g = state.game || {};
   $("gameHud").classList.toggle("on", !!g.active);
@@ -396,6 +440,8 @@ $("gameBtn").onclick = () => fetch("api/challenge/start", { method: "POST" });
 
 // ------------------------------------------------------------------ Platform
 const SPECS = [
+  { test: (m, g) => /thor/i.test(m) && g > 80, name: "Jetson AGX Thor", s: [["AI performance", "up to 2070 FP4 TFLOPS"], ["GPU", "2560-core Blackwell · 96 Tensor cores"], ["CPU", "14-core Arm Neoverse-V3AE"], ["Memory", "128 GB LPDDR5X · 273 GB/s"], ["Networking", "4× 25 GbE (QSFP28)"], ["Power", "40–130 W configurable"]] },
+  { test: (m) => /thor/i.test(m), name: "Jetson Thor T4000", s: [["AI performance", "up to 1200 FP4 TFLOPS"], ["GPU", "1536-core Blackwell"], ["CPU", "12-core Arm Neoverse-V3AE"], ["Memory", "64 GB LPDDR5X · 273 GB/s"], ["Size", "Jetson Thor module"], ["Power", "40–70 W configurable"]] },
   { test: (m, g) => /agx/i.test(m) && g > 40, name: "Jetson AGX Orin 64GB", s: [["AI performance", "up to 275 TOPS (INT8)"], ["GPU", "2048-core Ampere · 64 Tensor cores"], ["CPU", "12-core Arm Cortex-A78AE"], ["Memory", "64 GB LPDDR5 · 204.8 GB/s"], ["Accelerators", "2× NVDLA v2"], ["Power", "15–60 W configurable"]] },
   { test: (m) => /agx/i.test(m), name: "Jetson AGX Orin 32GB", s: [["AI performance", "up to 200 TOPS (INT8)"], ["GPU", "1792-core Ampere · 56 Tensor cores"], ["CPU", "8-core Arm Cortex-A78AE"], ["Memory", "32 GB LPDDR5 · 204.8 GB/s"], ["Accelerators", "2× NVDLA v2"], ["Power", "15–40 W configurable"]] },
   { test: (m, g) => /nx/i.test(m) && g > 12, name: "Jetson Orin NX 16GB", s: [["AI performance", "up to 157 TOPS (Super)"], ["GPU", "1024-core Ampere · 32 Tensor cores"], ["CPU", "8-core Arm Cortex-A78AE"], ["Memory", "16 GB LPDDR5 · 102.4 GB/s"], ["Accelerators", "2× NVDLA v2"], ["Power", "10–40 W configurable"]] },
@@ -414,7 +460,7 @@ function renderPlatform() {
   $("specs").innerHTML = sp.s.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("");
   const rows = [["Ask the Camera", "c-ask", `${p.vlm} + whisper ${p.whisper}`, st.vlm], ["Generative AI", "c-gen", p.sd_model.split("/")[1], st.genai],
     ["Pose", "c-pose", `${p.pose_model} TensorRT`, st.pose], ["AI Detect", "c-det", "NanoOWL OWL-ViT B/32 TensorRT", st.detect],
-    ["Robot Mirror", "c-mir", `${p.pose_model} + depth IK → ROS 2`, st.pose]];
+    ["Robot Mirror", "c-mir", `${p.pose_model} + depth IK + MediaPipe hands → ROS 2`, st.hands === "ready" ? st.pose : st.hands]];
   $("models").innerHTML = rows.map(([n, c, m, s]) => `<div class="${c}"><span>${n}</span><code>${m}</code><small class="${s === "ready" ? "ready" : ""}">${s === "ready" ? "● loaded" : s || "waiting"}</small></div>`).join("");
   spark($("spGpu"), gpuHist, 100, "#76b900");
   spark($("spPow"), powHist, Math.max(10, ...powHist), "#f08a24");

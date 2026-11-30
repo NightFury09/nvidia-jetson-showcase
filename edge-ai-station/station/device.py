@@ -42,7 +42,21 @@ TIERS = {
         "whisper": "base.en",
         "cam": (640, 480, 30),
     },
-    # AGX Orin 32 / 64 GB, Jetson Thor
+    # Jetson AGX Thor (T5000 128 GB / T4000 64 GB), JetPack 7
+    "thor": {
+        "label": "Jetson AGX Thor",
+        "memory_mode": "resident",
+        "vlm": "qwen2.5vl:7b",
+        "sd_model": "stabilityai/sdxl-turbo",
+        "sd_vae": "madebyollin/taesdxl",
+        "sd_size": 512,
+        "pose_model": "yolo11x-pose",
+        "pose_imgsz": 640,
+        "owl_model": "google/owlvit-base-patch32",
+        "whisper": "small.en",
+        "cam": (848, 480, 30),
+    },
+    # AGX Orin 32 / 64 GB
     "agx": {
         "label": "Jetson AGX Orin",
         "memory_mode": "resident",
@@ -87,7 +101,9 @@ def total_mem_gb():
 
 def pick_tier(model, mem_gb):
     name = model.lower()
-    if "agx" in name or "thor" in name or mem_gb > 24:
+    if "thor" in name:          # "NVIDIA Jetson AGX Thor Developer Kit" / "NVIDIA Jetson Thor ..."
+        return "thor"
+    if "agx" in name or mem_gb > 24:
         return "agx"
     if "nx" in name and mem_gb > 12:
         return "nx"

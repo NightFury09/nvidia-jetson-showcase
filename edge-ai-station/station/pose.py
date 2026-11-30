@@ -47,6 +47,8 @@ class PoseEngine:
         self.imgsz = int(prof["pose_imgsz"])
         self.dir = models_dir
         self.model = None
+        self.half = False
+        self.backend = ""
         self.ms = 0.0
 
     def engine_path(self):
@@ -75,16 +77,29 @@ class PoseEngine:
         except ImportError:
             pass
         path = self.engine_path()
-        if not os.path.exists(path):
-            print(f"[pose] building TensorRT engine for {self.name} (first run, a few minutes)", flush=True)
-            self.build()
-        self.model = YOLO(path, task="pose")
-        self.model.predict(np.zeros((480, 640, 3), np.uint8), imgsz=self.imgsz, verbose=False)
-        print(f"[pose] {self.name} TensorRT ready", flush=True)
+        try:
+            if not os.path.exists(path):
+                print(f"[pose] building TensorRT engine for {self.name} (first run, a few minutes)", flush=True)
+                self.build()
+            self.model = YOLO(path, task="pose")
+            self.model.predict(np.zeros((480, 640, 3), np.uint8), imgsz=self.imgsz, verbose=False)
+            self.backend = "TensorRT FP16"
+        except Exception as e:  # noqa: BLE001
+            # e.g. a TensorRT version Ultralytics can't export with (JetPack 7.x): run the
+            # PyTorch model on the GPU instead -- still real-time on Thor / AGX.
+            print(f"[pose] TensorRT unavailable ({e}); using PyTorch FP16 on the GPU", flush=True)
+            with _cwd(self.dir):
+                self.model = YOLO(f"{self.name}.pt")
+            self.half = True
+            self.model.predict(np.zeros((480, 640, 3), np.uint8), imgsz=self.imgsz, device=0,
+                               half=True, verbose=False)
+            self.backend = "PyTorch FP16"
+        print(f"[pose] {self.name} {self.backend} ready", flush=True)
 
     def infer(self, bgr):
         t = time.time()
-        r = self.model.predict(bgr, imgsz=self.imgsz, conf=0.4, verbose=False)[0]
+        kw = {"device": 0, "half": True} if self.half else {}
+        r = self.model.predict(bgr, imgsz=self.imgsz, conf=0.4, verbose=False, **kw)[0]
         self.ms = (time.time() - t) * 1000
         people = []
         if r.keypoints is None or r.boxes is None or len(r.boxes) == 0:
@@ -117,16 +132,25 @@ def draw_people(img, people, mirror, highlight=None):
 
 
 # --------------------------------------------------------------------------- robot
+LKNEE, RKNEE, LANK, RANK = 13, 14, 15, 16
 ARM_JOINTS = ["shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow"]
+LEG_JOINTS = ["hip_pitch", "hip_roll", "knee"]
+FINGER_JOINTS = ["thumb", "index", "middle", "ring", "pinky"]
 JOINT_NAMES = (["torso_yaw", "head_yaw", "head_pitch"]
-               + [f"left_{j}" for j in ARM_JOINTS] + [f"right_{j}" for j in ARM_JOINTS])
+               + [f"left_{j}" for j in ARM_JOINTS] + [f"right_{j}" for j in ARM_JOINTS]
+               + [f"left_{j}" for j in LEG_JOINTS] + [f"right_{j}" for j in LEG_JOINTS]
+               + [f"left_{j}" for j in FINGER_JOINTS] + [f"right_{j}" for j in FINGER_JOINTS])
+FINGER_MAX = 1.5                       # rad of curl for a closed fist
 LIMITS = {"shoulder_pitch": (-1.0, 3.1), "shoulder_roll": (-0.3, 2.6),
           "shoulder_yaw": (-1.6, 1.6), "elbow": (0.0, 2.5),
-          "torso_yaw": (-0.9, 0.9), "head_yaw": (-1.0, 1.0), "head_pitch": (-0.5, 0.5)}
+          "hip_pitch": (-0.6, 1.9), "hip_roll": (-0.3, 0.9), "knee": (0.0, 2.2),
+          "torso_yaw": (-0.8, 0.8), "head_yaw": (-1.0, 1.0), "head_pitch": (-0.5, 0.5),
+          **{f: (0.0, FINGER_MAX) for f in FINGER_JOINTS}}
 
 # Robot dimensions (metres) -- shared with the browser (/robot.json) and the URDF.
-DIMS = {"shoulder_width": 0.44, "upper_arm": 0.30, "forearm": 0.27, "torso_height": 0.55,
-        "neck": 0.10, "head": 0.20, "base_height": 0.75}
+DIMS = {"shoulder_width": 0.44, "upper_arm": 0.30, "forearm": 0.25, "torso_height": 0.55,
+        "neck": 0.10, "head": 0.20, "hip_width": 0.20, "thigh": 0.36, "shin": 0.34,
+        "foot": 0.20, "palm": 0.08, "finger": 0.065, "base_height": 0.76}
 
 
 def _unit(v):
@@ -158,17 +182,43 @@ def arm_fk(pitch, roll, yaw, elbow):
     return up, fore
 
 
+def _blend(new, old, w):
+    return old + w * (new - old)
+
+
 def arm_ik(u, f, prev):
-    """Inverse of arm_fk. u, f: unit upper-arm / forearm vectors (left-arm convention)."""
+    """Inverse of arm_fk. u, f: unit upper-arm / forearm vectors (left-arm convention).
+
+    Near the two singularities the angle is ill-defined and noise swings it wildly, so
+    it is faded towards its previous value instead of switched hard:
+      * pitch, when the upper arm points straight out sideways (no forward/up component)
+      * shoulder yaw (upper-arm twist), when the elbow is nearly straight
+    """
     pitch_p, roll_p, yaw_p, _ = prev
     roll = math.asin(float(np.clip(u[0], -1, 1)))
     horiz = math.hypot(u[1], u[2])
-    pitch = math.atan2(u[2], -u[1]) if horiz > 0.2 else pitch_p   # singular when arm is straight out sideways
+    pitch_raw = math.atan2(u[2], -u[1])
+    pitch_raw = pitch_p + _wrap(pitch_raw - pitch_p)
+    pitch = _blend(pitch_raw, pitch_p, float(np.clip((horiz - 0.15) / 0.35, 0, 1)))
     R = _rx(-pitch) @ _rz(roll)
     fl = R.T @ f
     elbow = math.acos(float(np.clip(-fl[1], -1, 1)))
-    yaw = math.atan2(fl[0], fl[2]) if math.sin(elbow) > 0.3 else yaw_p * 0.9
+    yaw_raw = yaw_p + _wrap(math.atan2(fl[0], fl[2]) - yaw_p)
+    w = float(np.clip((math.sin(elbow) - 0.3) / 0.4, 0, 1))
+    yaw = _blend(yaw_raw, yaw_p * 0.97, w)
     return [pitch, roll, yaw, elbow]
+
+
+def leg_ik(u, f):
+    """u, f: unit thigh / shin vectors (left-leg convention, outward = +x)."""
+    roll = math.asin(float(np.clip(u[0], -1, 1)))
+    pitch = math.atan2(u[2], -u[1])
+    knee = math.acos(float(np.clip(np.dot(u, f), -1, 1)))
+    return [pitch, roll, knee]
+
+
+def _wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
 
 
 def _clamp(name, v):
@@ -178,9 +228,9 @@ def _clamp(name, v):
 
 
 class OneEuro:
-    """Low-lag smoothing so the robot is steady when you are, and quick when you move."""
+    """Low-lag smoothing: steady when you hold still, quick when you move."""
 
-    def __init__(self, min_cutoff=1.2, beta=0.6, dcutoff=1.0):
+    def __init__(self, min_cutoff=1.0, beta=0.5, dcutoff=1.0):
         self.mc, self.beta, self.dc = min_cutoff, beta, dcutoff
         self.x = self.dx = None
         self.t = None
@@ -190,111 +240,223 @@ class OneEuro:
         r = 2 * math.pi * cut * dt
         return r / (r + 1)
 
+    def reset(self):
+        self.x = None
+
     def __call__(self, x, t):
         if self.x is None:
-            self.x, self.dx, self.t = x, 0.0, t
+            self.x, self.dx, self.t = x, 0.0 * x, t
             return x
         dt = max(1e-3, t - self.t)
         self.t = t
         dx = (x - self.x) / dt
         self.dx = self.dx + self._a(self.dc, dt) * (dx - self.dx)
-        cut = self.mc + self.beta * abs(self.dx)
+        cut = self.mc + self.beta * np.abs(self.dx)
         self.x = self.x + self._a(cut, dt) * (x - self.x)
         return self.x
 
 
+# per-joint smoothing: (min_cutoff Hz, beta, deadband rad, max speed rad/s)
+TUNE = {"torso_yaw": (0.4, 0.3, 0.035, 2.5), "head_yaw": (0.8, 0.4, 0.03, 4.0),
+        "head_pitch": (0.6, 0.3, 0.03, 3.0), "arm": (1.2, 0.8, 0.02, 7.0),
+        "leg": (0.6, 0.3, 0.03, 5.0), "finger": (1.5, 0.5, 0.04, 9.0)}
+
+
+def _tune(name):
+    key = name.replace("left_", "").replace("right_", "")
+    if key in ARM_JOINTS:
+        return TUNE["arm"]
+    if key in LEG_JOINTS:
+        return TUNE["leg"]
+    if key in FINGER_JOINTS:
+        return TUNE["finger"]
+    return TUNE[key]
+
+
 class MirrorSolver:
+    """Turns the nearest person's keypoints (+ depth, + finger curls) into robot joints."""
+    LOCK_LOST_S = 0.8          # keep mirroring the same person through short dropouts
+    HOLD_S = 0.5               # hold a limb this long when its keypoints vanish, then relax
+
     def __init__(self):
         self.q = {n: 0.0 for n in JOINT_NAMES}
-        self.filters = {n: OneEuro() for n in JOINT_NAMES}
-        self.target = None          # index of the person being mirrored
+        self.filters = {n: OneEuro(*_tune(n)[:2]) for n in JOINT_NAMES}
+        self.kp_filter = OneEuro(1.5, 0.05)        # image-space keypoint smoothing (pixels)
+        self.z_filter = OneEuro(1.0, 0.2)          # per-keypoint depth smoothing (metres)
+        self.last_seen = {n: 0.0 for n in JOINT_NAMES}
+        self.target = None          # index into the current people list
+        self.lock_box = None
+        self.lock_t = 0.0
         self.tracking = False
         self.used_depth = False
+        self.legs_visible = False
+        self.kp = None              # smoothed keypoints of the mirrored person
+        self.z0, self.z0_t = None, 0.0   # filtered chest distance
+        self._t = time.time()
 
+    # ------------------------------------------------------------- who to mirror
     @staticmethod
-    def pick(people, frame):
-        """Mirror the nearest person with both shoulders visible."""
-        best, best_key = None, None
+    def _iou(a, b):
+        x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+        x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / area if area > 0 else 0.0
+
+    def pick(self, people, frame):
+        now = time.time()
+        ok = []
         for i, p in enumerate(people):
             kp = p["kp"]
             if kp[LSH, 2] < KP_CONF or kp[RSH, 2] < KP_CONF:
                 continue
-            width = abs(kp[LSH, 0] - kp[RSH, 0])
+            if abs(kp[LSH, 0] - kp[RSH, 0]) < 22:       # too far away to mirror well
+                continue
+            ok.append(i)
+        if not ok:
+            return None
+        # stick with the person we were mirroring
+        if self.lock_box is not None and now - self.lock_t < self.LOCK_LOST_S:
+            best = max(ok, key=lambda i: self._iou(people[i]["box"], self.lock_box))
+            if self._iou(people[best]["box"], self.lock_box) > 0.25:
+                return best
+        # otherwise the nearest one (depth), or the biggest when there is no depth
+        def key(i):
+            kp = people[i]["kp"]
             mid = ((kp[LSH, 0] + kp[RSH, 0]) / 2, (kp[LSH, 1] + kp[RSH, 1]) / 2)
-            z = frame.point(*mid, win=5) if frame.depth is not None else None
-            key = -z[2] if z is not None else width / 1000.0   # nearer (or bigger) wins
-            if best_key is None or key > best_key:
-                best, best_key = i, key
+            z = frame.point(*mid, win=5)
+            return -z[2] if z is not None else abs(kp[LSH, 0] - kp[RSH, 0]) / 1000.0
+        best = max(ok, key=key)
+        self.kp_filter.reset()
+        self.z_filter.reset()
+        self.z0 = None
         return best
 
-    def update(self, people, frame):
+    # -------------------------------------------------------------------- update
+    def _relax(self, now, names=None):
+        for n in names or self.q:
+            if now - self.last_seen[n] > self.HOLD_S:
+                target = 0.25 * FINGER_MAX if n.split("_")[-1] in FINGER_JOINTS else 0.0
+                self.q[n] += (target - self.q[n]) * 0.06
+                self.filters[n].reset()
+
+    def update(self, people, frame, finger_curls=None):
         now = time.time()
         idx = self.pick(people, frame)
         self.target = idx
         if idx is None:
             self.tracking = False
-            # drift gently back to a neutral stance
-            for n in self.q:
-                self.q[n] *= 0.92
+            self.kp = None
+            self._relax(now)
             return self.q
-        kp = people[idx]["kp"]
         self.tracking = True
+        self.lock_box, self.lock_t = people[idx]["box"].copy(), now
 
-        pts = {}
-        sh_z = None
-        for i in (LSH, RSH):
-            p = frame.point(kp[i, 0], kp[i, 1], win=4)
-            if p is not None:
-                sh_z = p[2] if sh_z is None else (sh_z + p[2]) / 2
-        self.used_depth = sh_z is not None
+        raw_kp = people[idx]["kp"]
+        conf = raw_kp[:, 2]
+        xy = self.kp_filter(raw_kp[:, :2].astype(np.float64), now)
+        if self.kp is not None:                      # don't let a low-confidence point jump
+            low = conf < KP_CONF
+            xy[low] = self.kp[low, :2]
+        self.kp = np.column_stack([xy, conf])
+
+        # ---- lift to 3-D with depth, rejecting outliers
         fx = frame.intr[0] if frame.intr else 600.0
         cx, cy = (frame.intr[2], frame.intr[3]) if frame.intr else (frame.bgr.shape[1] / 2, frame.bgr.shape[0] / 2)
-        z0 = sh_z or 2.0
-        for i in range(17):
-            if kp[i, 2] < KP_CONF:
-                continue
-            p = frame.point(kp[i, 0], kp[i, 1], win=3) if self.used_depth else None
-            if p is None or abs(p[2] - z0) > 0.7:     # missing depth or hit the background
-                p = np.array([(kp[i, 0] - cx) * z0 / fx, (kp[i, 1] - cy) * z0 / fx, z0], np.float32)
-            pts[i] = p
+        # Reference distance = the chest, not the shoulders: shoulder keypoints sit on the
+        # body outline, so their depth often hits the wall behind the visitor.
+        msh = (xy[LSH] + xy[RSH]) / 2
+        sw = float(np.linalg.norm(xy[LSH] - xy[RSH]))
+        chest_xy = ((xy[LHIP] + xy[RHIP]) / 2 * 0.3 + msh * 0.7) if conf[LHIP] > KP_CONF and conf[RHIP] > KP_CONF \
+            else msh + np.array([0.0, 0.35 * sw])
+        chest = frame.point(chest_xy[0], chest_xy[1], win=max(4, int(sw * 0.12)))
+        if chest is not None and (self.z0 is None or abs(chest[2] - self.z0) < 0.5 or now - self.z0_t > 0.5):
+            self.z0 = chest[2] if self.z0 is None else self.z0 + 0.35 * (chest[2] - self.z0)
+            self.z0_t = now
+        self.used_depth = self.z0 is not None and now - self.z0_t < 1.0
+        z0 = self.z0 if self.used_depth else 2.0
+        z = np.full(17, z0)
+        if self.used_depth:
+            for i in range(17):
+                if conf[i] < KP_CONF:
+                    continue
+                u, v = xy[i]
+                if i in (LSH, RSH):                 # step 15 % inwards, off the silhouette edge
+                    u, v = (u, v) + (msh - (u, v)) * 0.3
+                p = frame.point(u, v, win=3)
+                if p is not None:
+                    # a hand can be ~0.7 m in front of the shoulders, never far behind them;
+                    # anything else is depth leaking past the limb onto the background
+                    d = p[2] - z0
+                    z[i] = z0 + (d if -0.75 < d < 0.3 else 0.0)
+            z = self.z_filter(z, now)
+        pts = {i: np.array([(xy[i, 0] - cx) * z[i] / fx, (xy[i, 1] - cy) * z[i] / fx, z[i]])
+               for i in range(17) if conf[i] >= KP_CONF}
 
-        # body frame from shoulders (+ hips when visible), expressed in camera coords
+        # ---- body frame from shoulders (+ hips when visible), in camera coords
         X = _unit(pts[LSH] - pts[RSH])                         # person's left
         mid_sh = (pts[LSH] + pts[RSH]) / 2
-        if LHIP in pts and RHIP in pts:
-            up0 = _unit(mid_sh - (pts[LHIP] + pts[RHIP]) / 2)
-        else:
-            up0 = np.array([0, -1.0, 0])
+        hips = LHIP in pts and RHIP in pts
+        up0 = _unit(mid_sh - (pts[LHIP] + pts[RHIP]) / 2) if hips else np.array([0, -1.0, 0])
         Y = _unit(up0 - np.dot(up0, X) * X)
         Z = np.cross(X, Y)                                     # person's forward (towards camera)
         B = np.stack([X, Y, Z])                                # camera -> body
 
         raw = {}
-        # torso yaw: how far the shoulder line is turned from facing the camera
-        person_yaw = math.atan2(float(X[2]), float(X[0]))
-        raw["torso_yaw"] = -person_yaw                          # mirror image turns the other way
-        # head from nose vs ears (2-D, robust when close)
+        raw["torso_yaw"] = -0.8 * math.atan2(float(X[2]), float(X[0]))   # mirror turns the other way
         if NOSE in pts and (LEAR in pts or REAR in pts):
             ears = [pts[i] for i in (LEAR, REAR) if i in pts]
-            em = sum(ears) / len(ears)
-            d = B @ (pts[NOSE] - em)
+            d = B @ (pts[NOSE] - sum(ears) / len(ears))
             raw["head_yaw"] = -math.atan2(float(d[0]), 0.09)
-            raw["head_pitch"] = math.atan2(float(-d[1]), 0.12) * 0.8
-        # arms: person's RIGHT arm drives robot's LEFT arm (mirror), and vice versa
-        for person_side, robot_side, s in (("right", "left", -1), ("left", "right", 1)):
-            sh, el, wr = (RSH, REL, RWR) if person_side == "right" else (LSH, LEL, LWR)
-            if sh not in pts or el not in pts:
-                continue
-            u = B @ _unit(pts[el] - pts[sh])
-            f = B @ _unit(pts[wr] - pts[el]) if wr in pts else u.copy()
-            u[0] *= s          # make "outward" +x for both arms
-            f[0] *= s
-            prev = [self.q[f"{robot_side}_{j}"] for j in ARM_JOINTS]
-            for j, v in zip(ARM_JOINTS, arm_ik(_unit(u), _unit(f), prev)):
-                raw[f"{robot_side}_{j}"] = v
+            raw["head_pitch"] = math.atan2(float(-d[1]), 0.12) * 0.7
 
+        # arms: person's RIGHT arm drives robot's LEFT arm (mirror), and vice versa
+        for p_side, r_side, s in (("right", "left", -1), ("left", "right", 1)):
+            shi, eli, wri = (RSH, REL, RWR) if p_side == "right" else (LSH, LEL, LWR)
+            if shi not in pts or eli not in pts:
+                continue
+            u = B @ _unit(pts[eli] - pts[shi])
+            f = B @ _unit(pts[wri] - pts[eli]) if wri in pts else u.copy()
+            u[0] *= s
+            f[0] *= s
+            prev = [self.q[f"{r_side}_{j}"] for j in ARM_JOINTS]
+            for j, v in zip(ARM_JOINTS, arm_ik(_unit(u), _unit(f), prev)):
+                raw[f"{r_side}_{j}"] = v
+
+        # legs (only when the camera sees knees)
+        self.legs_visible = False
+        for p_side, r_side, s in (("right", "left", -1), ("left", "right", 1)):
+            hi, ki, ai = (RHIP, RKNEE, RANK) if p_side == "right" else (LHIP, LKNEE, LANK)
+            if hi not in pts or ki not in pts:
+                continue
+            self.legs_visible = True
+            u = B @ _unit(pts[ki] - pts[hi])
+            f = B @ _unit(pts[ai] - pts[ki]) if ai in pts else u.copy()
+            u[0] *= s
+            f[0] *= s
+            for j, v in zip(LEG_JOINTS, leg_ik(_unit(u), _unit(f))):
+                raw[f"{r_side}_{j}"] = v
+
+        # fingers: person's right hand -> robot's left hand
+        if finger_curls:
+            for p_side, r_side in (("right", "left"), ("left", "right")):
+                for fname, c in finger_curls.get(p_side, {}).items():
+                    raw[f"{r_side}_{fname}"] = c * FINGER_MAX
+
+        dt = max(1e-3, now - self._t)
+        self._t = now
         for n, v in raw.items():
-            self.q[n] = _clamp(n, self.filters[n](v, now))
+            mc, beta, dead, vmax = _tune(n)
+            v = self.q[n] + _wrap(v - self.q[n])               # no 2*pi jumps into the filter
+            v = float(self.filters[n](v, now))
+            self.last_seen[n] = now
+            step = v - self.q[n]
+            if abs(step) < dead:                               # deadband: ignore ~1 degree shiver
+                continue
+            step -= math.copysign(dead, step) * 0.5            # ease out of the deadband, no jump
+            step = max(-vmax * dt, min(vmax * dt, step))       # speed limit: no snapping
+            self.q[n] = _clamp(n, self.q[n] + step)
+        self._relax(now)
         return self.q
 
 

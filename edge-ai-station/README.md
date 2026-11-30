@@ -1,111 +1,207 @@
 # Edge AI Station
 
-Five on-device AI demos behind one touch UI, on **any JetPack 6 Jetson** (Orin Nano, Orin NX, AGX Orin). No internet, nothing in the cloud.
+Five on-device AI demos behind one touch screen, on **any NVIDIA Jetson**: Orin Nano, Orin NX, AGX Orin (JetPack 6) and AGX Thor (JetPack 7). No internet and nothing in the cloud once it is set up.
 
-| Tab | What visitors do | Model (picked per board) |
+| Tab | What visitors do | Runs on |
 |---|---|---|
-| **Ask the Camera** | Hold the button and ask out loud; the camera answers and can narrate the scene | Qwen2.5-VL 3B/7B or Moondream2 (Ollama) + Whisper + Piper |
-| **Generative AI** | Type or say a prompt and get an image in about a second | SD-Turbo / SDXL-Turbo, 1 step + TAESD |
-| **Pose** | Live skeletons for everyone in view | YOLO11-pose, TensorRT FP16 |
-| **AI Detect** | Name any object; it is boxed with its distance | NanoOWL (OWL-ViT), TensorRT |
-| **Robot Mirror** 🆕 | A dual-arm robot copies your arms, torso and head; *Strike the Pose* game | YOLO11-pose + RealSense depth → IK → ROS 2 `/joint_states` |
+| **Ask the Camera** | Hold the button and ask out loud; the camera answers and can narrate the scene | VLM via Ollama + Whisper + Piper |
+| **Generative AI** | Type or say a prompt and get an image in about a second | SD-Turbo / SDXL-Turbo, 1 step + tiny VAE |
+| **Pose** | Live skeletons for everyone in view | YOLO11-pose on TensorRT |
+| **AI Detect** | Name any object; it is boxed with its distance | NanoOWL (OWL-ViT) + RealSense depth |
+| **Robot Mirror** | A robot copies your arms, fingers, legs, torso and head; *Strike the Pose* game | pose + hand tracking + depth → IK → ROS 2 `/joint_states` |
 
-The station idles on **Robot Mirror** with a "Wave at the robot" banner, so anyone walking past sees the robot copy them. That loop is what pulls people in.
+When nobody touches the screen, it falls back to **Robot Mirror** with a "Wave at the robot" banner, so anyone walking past sees the robot copy them.
 
-## Quick start
+---
+
+## Setting it up on a Jetson
+
+### 1. What you need
+
+| | |
+|---|---|
+| Jetson | Orin Nano 8 GB, Orin NX, AGX Orin, or AGX Thor, flashed with **JetPack 6.x** (Orin) or **JetPack 7.x** (Thor) |
+| Camera | **Intel RealSense D455** (D435 also works) on a **USB-3** port. A USB webcam works too; without depth, Robot Mirror runs in 2-D and AI Detect shows no distances. |
+| Display | Monitor or touch screen on the Jetson, logged into the desktop (for the full-screen kiosk) |
+| Network | Internet **during setup only**: ~15 GB of downloads on Orin Nano, ~40 GB on AGX/Thor |
+| Optional | ROS 2 (Humble on JetPack 6, Jazzy on JetPack 7) for the `/joint_states` topics and RViz. A USB mic or speakerphone and speakers for Ask the Camera. |
+
+### 2. System packages (once per Jetson)
 
 ```bash
-cd edge-ai-station
-./setup.sh          # venv + models for THIS board (one-off, needs internet, ~20-40 min)
-./run.sh            # -> http://<jetson-ip>:8020
-./run.sh kiosk      # full-screen UI on the Jetson's own display
+sudo apt update
+sudo apt install -y git curl python3-venv python3-pip nvidia-jetpack
 ```
 
-`kiosk` also works over SSH, but someone must be **logged into the Jetson's desktop**: it can't draw on the login screen.
+`nvidia-jetpack` brings CUDA, cuDNN and TensorRT (most flashed images already have it).
 
-### Booth mode (power on → demo running)
+Then run the board at full performance:
 
 ```bash
-./run.sh autostart   # station + kiosk start at desktop login
+sudo nvpmodel -m 0 && sudo jetson_clocks
+```
+
+On Orin Nano/NX "Super", choose **MAXN SUPER** in the power-mode menu instead of `-m 0`.
+
+### 3. Get the code and run setup
+
+```bash
+git clone https://github.com/NightFury09/nvidia-jetson-showcase.git
+cd nvidia-jetson-showcase/edge-ai-station
+./setup.sh
+```
+
+`setup.sh` first prints what it found (board, JetPack, CUDA, TensorRT, Ollama, ROS 2, camera, disk space) and stops if a required package is missing. It then:
+
+1. creates `.venv` and installs the **PyTorch build that matches the JetPack**:
+   - JetPack 6: `pypi.jetson-ai-lab.io/jp6/cu126`
+   - JetPack 7: `download.pytorch.org/whl/cu130` or `cu132`
+2. installs the Python packages, NanoOWL and MediaPipe;
+3. picks the **models for this board** (see the tiers below) and downloads them;
+4. builds the TensorRT engines **on this board**. Engines are GPU-specific and can't be copied between Jetsons.
+5. installs Ollama if it's missing (asks for sudo) and pulls the vision-language model.
+
+It takes 20–40 minutes. Re-running it is safe: finished steps are skipped. `./setup.sh check` shows the detection without installing anything.
+
+### 4. Run it
+
+```bash
+./run.sh            # start the station  ->  http://<jetson-ip>:8020
+./run.sh kiosk      # full screen on the Jetson's monitor (works from SSH too)
+./run.sh status     # what's running
+./run.sh stop       # stop everything
+./run.sh logs       # follow the log
+```
+
+Models load in the background after start; each tab shows its own loading status. Robot Mirror is ready in about 15 s.
+
+`kiosk` needs someone **logged into the Jetson's desktop**. It can't draw on the login screen.
+
+### 5. Booth mode: power on → demo running
+
+```bash
+./run.sh autostart     # start the station + kiosk whenever the desktop logs in
 sudo sed -i 's/^#\?\s*AutomaticLoginEnable.*/AutomaticLoginEnable = true/; s/^#\?\s*AutomaticLogin =.*/AutomaticLogin = rptech/' /etc/gdm3/custom.conf
 ```
 
-Optional, on the booth unit only: keep the screen from blanking or locking during the show.
+The `sed` line turns on automatic desktop login; replace `rptech` with your user name. Optionally, on the booth unit only, keep the screen from blanking or locking during the show:
 
 ```bash
 gsettings set org.gnome.desktop.session idle-delay 0
 gsettings set org.gnome.desktop.screensaver lock-enabled false
 ```
 
-Plug an **Intel RealSense D455** into a USB-3 port. A USB webcam also works (no depth, so Robot Mirror runs in 2-D), and without any camera a test card keeps the UI usable.
+---
 
-## Runs on any Jetson: the model tiers
+## Model tiers: how it fits any Jetson
 
-`station/device.py` reads the module name and memory and picks a tier:
+`station/device.py` reads the module name and memory and picks a tier. Check what it picked with `.venv/bin/python -m station.device`.
 
-| Tier | Boards | VLM | Image model | Pose | Memory mode |
+| Tier | Boards | Ask the Camera | Generative AI | Pose | Memory mode |
 |---|---|---|---|---|---|
-| `nano` | Orin Nano 4/8 GB, Orin NX 8 GB | moondream ¹ | SD-Turbo | yolo11n-pose @480 | **swap**: VLM and diffusion take turns |
+| `nano` | Orin Nano 4/8 GB, Orin NX 8 GB | moondream ¹ | SD-Turbo | yolo11n-pose @480 | **swap** |
 | `nx` | Orin NX 16 GB | qwen2.5vl:3b | SD-Turbo | yolo11s-pose | resident |
-| `agx` | AGX Orin 32/64 GB, Thor | qwen2.5vl:7b | SDXL-Turbo | yolo11m-pose | resident: all five loaded at once |
+| `agx` | AGX Orin 32/64 GB | qwen2.5vl:7b | SDXL-Turbo | yolo11m-pose | resident |
+| `thor` | AGX Thor (T5000 / T4000) | qwen2.5vl:7b | SDXL-Turbo | yolo11x-pose | resident |
 
-¹ Qwen2.5-VL-3B needs ~4.4 GB inside Ollama (its vision graph alone is 1.8 GB), which doesn't fit next to the other demos on 8 GB. Moondream2 is 1.2 GB and runs fully on the GPU; it is prompted in its raw `Question/Answer` format because its Ollama chat template returns empty answers.
+- **swap:** the VLM and the image model take turns in memory; opening one of those tabs loads it in a few seconds.
+- **resident:** all five demos stay loaded, so tab switches are instant.
 
-In **swap** mode the light models (pose, NanoOWL, speech) stay loaded, and opening *Ask the Camera* or *Generative AI* swaps the matching heavy model in (a few seconds on first open). Every choice can be overridden:
+Every tier also runs MediaPipe finger tracking (CPU), NanoOWL and Whisper/Piper.
+
+¹ Qwen2.5-VL-3B needs ~4.4 GB inside Ollama (its vision graph alone is 1.8 GB), which doesn't fit next to the other demos on 8 GB. Moondream2 needs 1.2 GB and runs fully on the GPU. It's prompted in its raw `Question/Answer` format because its Ollama chat template returns empty answers.
+
+Override any choice:
 
 ```bash
-STATION_TIER=nx ./run.sh
-STATION_VLM=gemma3:4b STATION_SD=stabilityai/sd-turbo ./run.sh
+STATION_TIER=agx ./run.sh
+STATION_VLM=gemma3:12b ./run.sh         # pull it first: ollama pull gemma3:12b
+STATION_POSE=yolo11l-pose ./setup.sh models && STATION_POSE=yolo11l-pose ./run.sh
 STATION_CAMERA=webcam STATION_WEBCAM=0 ./run.sh
 ```
 
-TensorRT engines are built **on the board that runs them** (they are GPU-specific). Moving to a different Jetson means running `./setup.sh models` there.
+---
+
+## Notes for Jetson AGX Thor (JetPack 7)
+
+- **Check your JetPack first:** `cat /etc/nv_tegra_release`. R38 = JetPack 7.0/7.1 (CUDA 13.0, TensorRT 10.13). R39 = JetPack 7.2 (CUDA 13.2, TensorRT 11). `setup.sh` handles both.
+- **PyTorch** comes from `download.pytorch.org/whl/cu130` (or `cu132` on 7.2), which includes Thor's GPU (sm_110). Check it with `.venv/bin/python -c "import torch;print(torch.cuda.get_arch_list())"`; the list should contain `sm_110`.
+- **TensorRT fallbacks.** Where a TensorRT engine can't be built on JetPack 7, the station uses PyTorch on the GPU instead. Thor is fast enough that this is still real-time. `./run.sh logs` shows which backend each model uses.
+  - Pose: Ultralytics expects TensorRT ≥ 10.15.
+  - AI Detect: TensorRT 11 removed the `--fp16` flag that NanoOWL's builder uses.
+- **pyrealsense2:** the PyPI wheel for Python 3.12 / aarch64 is built for JetPack 7. If the camera isn't found, install the udev rules: clone [librealsense](https://github.com/IntelRealSense/librealsense) and run `./scripts/setup_udev_rules.sh`, then replug the camera.
+- **Ollama:** the installer prints "Unsupported JetPack version" on JetPack 7. That message is harmless: its CUDA 13 backend runs on Thor's GPU. Check with `ollama ps` while Ask the Camera is open; it should say `100% GPU`.
+  - Some people see `qwen2.5vl` crash after many requests on Thor. The station reloads the model and retries automatically.
+  - If it keeps happening, switch models: `STATION_VLM=gemma3:12b`.
+- **ROS 2:** Jazzy (`sudo apt install ros-jazzy-ros-base`). `run.sh` sources it automatically.
+- Thor has no DLA; everything runs on the GPU, and the 14 CPU cores handle finger tracking and speech.
+
+---
 
 ## Measured on Orin Nano 8 GB Super (`nano` tier, D455)
 
 | | |
 |---|---|
-| Robot Mirror / Pose | 26–30 fps, ~25 ms pose inference, `/joint_states` 29.7 Hz |
-| AI Detect (NanoOWL) | ~13 fps, ~37 ms per frame |
+| Video | 30 fps, decoupled from inference |
+| Robot Mirror / Pose | AI 29–30 fps, ~26 ms pose; finger tracking ~15 Hz per hand on the CPU; `/joint_states` ~30 Hz |
+| AI Detect (NanoOWL TensorRT) | ~13 fps, ~37 ms per frame |
 | Generative AI (SD-Turbo 512²) | 0.5–0.76 s per image, ~9 s to load on tab open |
 | Ask the Camera (moondream) | first word ~0.15–0.2 s when warm, 43–52 tok/s; Piper TTS ~0.3 s |
 
+## Robot Mirror: how it stays smooth
+
+The robot is your mirror image: your right arm drives its left arm, so it moves on the same side of the screen as you.
+
+1. YOLO11-pose finds body keypoints.
+2. Each keypoint is smoothed (One-Euro filter) and lifted to 3-D with the RealSense depth. The reference distance is your **chest**, not your shoulders, because shoulder points sit on the body's outline, where depth often hits the wall behind you. Depth readings that are physically impossible for a limb are rejected.
+3. Arms, legs, torso and head are solved in your own body frame.
+   - Angles that are mathematically unstable fade towards their last good value instead of flipping. Examples: upper-arm twist with a straight elbow, and arm pitch with the arm straight out sideways.
+   - Every joint is unwrapped, filtered, deadbanded (~1°) and speed-limited.
+4. The robot locks onto one person and doesn't jump to someone else walking behind them.
+5. Fingers come from MediaPipe on a close crop around each wrist, so hands are found even at 2–3 m.
+
+On a synthetic test with realistic keypoint noise and depth dropouts, the arm holds steady to **under 1°**. The first version jumped by up to 113° in a single frame. The robot also settles within 0.2 s after a fast move.
+
 ## ROS 2
 
-When ROS 2 (Humble or Jazzy) is installed, `run.sh` sources it and the station publishes:
+When ROS 2 is installed, `run.sh` sources it and the station publishes:
 
 | Topic | Type | |
 |---|---|---|
-| `/joint_states` | `sensor_msgs/JointState` | Robot Mirror joints, ~30 Hz |
+| `/joint_states` | `sensor_msgs/JointState` | 39 Robot Mirror joints (torso, head, arms, legs, fingers), ~30 Hz |
 | `/edge_ai/people` | `std_msgs/String` (JSON) | pose keypoints |
 | `/edge_ai/detections` | `std_msgs/String` (JSON) | NanoOWL label, score, distance |
 | `/edge_ai/caption` | `std_msgs/String` | the VLM's last answer |
 
-To show the same robot in RViz on the Jetson (or any ROS 2 machine on the LAN with the same `ROS_DOMAIN_ID`):
+`./run.sh rviz` shows the same robot in RViz (`robot_state_publisher` + the URDF served at `/robot.urdf`). A real robot can subscribe to `/joint_states` too; the joint names and signs match the URDF.
 
-```bash
-./run.sh rviz
-```
+## Troubleshooting
 
-The Robot Mirror's joint names and signs match `/robot.urdf`, so a real dual-arm robot can subscribe to `/joint_states` too.
+| Symptom | Fix |
+|---|---|
+| "no camera" in the corner | `./run.sh stop && ./run.sh`. Another program (or a stuck copy) may be holding the RealSense; `stop` now stops every copy. Check `lsusb \| grep 8086`. |
+| Video dropouts, low fps | Plug the D455 straight into a **USB-3** port, not a hub; check with `lsusb -t` (5000M = USB 3). |
+| `./run.sh kiosk`: "No desktop session" | Log into the Jetson's desktop first, or set up booth mode. |
+| Microphone doesn't work from a phone/laptop | Browsers only allow the mic on `localhost` or HTTPS: `STATION_HTTPS=1 ./run.sh` and accept the certificate. |
+| Ask the Camera: "not ready" | `./run.sh status` should list Ollama; `ollama ps` should show the model on the GPU. |
+| Out of memory on an 8 GB board | Close other GPU apps and containers; keep the `nano` tier (swap mode). |
+| Robot doesn't move | Stand 1.5–3 m away, facing the camera, shoulders visible. The badge on the robot says what's being tracked. |
 
 ## Layout
 
 ```
-station/app.py        FastAPI server, vision loop, model loader
-station/device.py     board detection + model tiers
-station/camera.py     RealSense (colour + aligned depth) / webcam / test card
-station/pose.py       YOLO11-pose TensorRT, mirror IK, Strike-the-Pose game
-station/detect.py     NanoOWL open-vocabulary detection
-station/genai.py      SD-Turbo / SDXL-Turbo
-station/ask.py        Ollama VLM + faster-whisper + Piper
-station/robot.py      URDF generated from the same dimensions the browser uses
-station/ros_bridge.py optional ROS 2 publishers
-web/                  touch UI (three.js vendored, so it works offline)
+setup.sh / run.sh        install, start/stop, kiosk, autostart, rviz
+station/app.py           FastAPI server: model loader, inference loop, render loop, API
+station/device.py        board detection + model tiers
+station/camera.py        RealSense (colour + aligned depth) / webcam / test card
+station/pose.py          YOLO11-pose, mirror IK + smoothing, Strike-the-Pose game
+station/hands.py         MediaPipe finger tracking on the CPU
+station/detect.py        NanoOWL open-vocabulary detection
+station/genai.py         SD-Turbo / SDXL-Turbo
+station/ask.py           Ollama VLM + faster-whisper + Piper
+station/robot.py         URDF generated from the same dimensions the browser uses
+station/ros_bridge.py    optional ROS 2 publishers
+web/                     touch UI (three.js vendored, so it works offline)
 ```
 
 `models/` (weights, engines) and `.venv/` are not committed.
-
-## Mic note
-
-Browsers only allow the microphone on `localhost` or HTTPS. The kiosk (`./run.sh kiosk`) is fine. To use the voice features from a phone or laptop, run `STATION_HTTPS=1 ./run.sh` and accept the self-signed certificate.

@@ -26,6 +26,7 @@ from .camera import Camera, fps_meter
 from .detect import OwlEngine, draw_dets
 from .device import profile
 from .genai import GenAI
+from .hands import HandTracker, draw_hands
 from .pose import DIMS, JOINT_NAMES, Challenge, MirrorSolver, PoseEngine, draw_people
 from .robot import urdf
 
@@ -49,16 +50,20 @@ class Station:
         self.ask = Ask(PROF, MODELS)
         self.solver = MirrorSolver()
         self.game = Challenge()
-        self.status = {k: "waiting" for k in ("pose", "detect", "speech", "vlm", "genai")}
+        self.hands = HandTracker(MODELS)
+        self.status = {k: "waiting" for k in ("pose", "hands", "detect", "speech", "vlm", "genai")}
+        self.res = {}                       # newest inference results, drawn by _render
         self.jpeg = None
         self.jpeg_seq = 0
         self.jpeg_cond = threading.Condition()
         self.view_fps = fps_meter()
+        self.infer_fps = fps_meter()
         self.info = {"people": 0, "dets": [], "infer_ms": 0.0}
         self.jobs = queue.Queue()
         self.gen_count = 0
         threading.Thread(target=self._loader, name="loader", daemon=True).start()
-        threading.Thread(target=self._vision, name="vision", daemon=True).start()
+        threading.Thread(target=self._infer, name="infer", daemon=True).start()
+        threading.Thread(target=self._render, name="render", daemon=True).start()
 
     # ------------------------------------------------------------ model loading
     def _load(self, key, fn):
@@ -85,6 +90,7 @@ class Station:
     def _loader(self):
         # light models first, so the camera tabs come alive quickly
         self._load("pose", self.pose.load)
+        self._load("hands", self.hands.load)
         self._load("detect", self.owl.load)
         self._load("speech", self.ask.load_speech)
         if PROF["memory_mode"] == "resident":
@@ -122,43 +128,73 @@ class Station:
             if mode != "mirror":
                 self.game.active = False
 
-    # --------------------------------------------------------------- vision loop
-    def _vision(self):
+    # --------------------------------------------------------------- vision loops
+    # Three independent loops so nothing waits on anything else:
+    #   _infer   GPU: pose / NanoOWL on the newest frame, IK, ROS publishing
+    #   hands    CPU: two MediaPipe workers (station/hands.py), fed by _infer
+    #   _render  CPU: draws the newest results on every camera frame + JPEG, always ~30 fps
+    def _infer(self):
         seq = 0
         while True:
             f = self.cam.wait(seq)
-            if f is None:
+            if f is None or f.seq == seq:
                 continue
             seq = f.seq
             mode = self.mode
-            img = cv2.flip(f.bgr, 1) if MIRROR_VIEW else f.bgr.copy()
             try:
                 if mode in ("pose", "mirror") and self.status["pose"] == "ready":
                     people = self.pose.infer(f.bgr)
-                    self.info["people"] = len(people)
-                    self.info["infer_ms"] = self.pose.ms
-                    hl = None
+                    hl, hand_pts = None, None
                     if mode == "mirror":
-                        q = self.solver.update(people, f)
+                        curls = None
+                        if self.status["hands"] == "ready":
+                            curls = self.hands.update()
+                        q = self.solver.update(people, f, curls)
                         hl = self.solver.target
+                        if hl is not None and self.status["hands"] == "ready":
+                            self.hands.submit(f.bgr, self.solver.kp)
+                            hand_pts = dict(self.hands.points)
                         self.ros.joint_state(JOINT_NAMES, [q[n] for n in JOINT_NAMES])
                         self.game.update(q, self.solver.tracking)
-                    draw_people(img, people, MIRROR_VIEW, hl)
+                    self.res = {"people": people, "hl": hl, "hands": hand_pts, "dets": None}
+                    self.info.update(people=len(people), infer_ms=self.pose.ms)
                     if people and f.seq % 3 == 0:
                         self.ros.json("/edge_ai/people", [
                             {"score": round(p["score"], 2),
                              "keypoints": np.round(p["kp"], 1).tolist()} for p in people])
                 elif mode == "detect" and self.status["detect"] == "ready":
                     dets = self.owl.detect(f)
+                    self.res = {"people": None, "dets": dets}
                     self.info["dets"] = [{"label": d["label"], "score": d["score"], "dist": d["dist"]}
                                          for d in dets]
                     self.info["infer_ms"] = self.owl.ms
-                    draw_dets(img, dets, MIRROR_VIEW)
-                    if f.seq % 3 == 0:
-                        self.ros.json("/edge_ai/detections", self.info["dets"])
+                    self.ros.json("/edge_ai/detections", self.info["dets"])
+                else:
+                    self.res = {}
+                    continue
+                self.infer_fps.tick()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
                 time.sleep(0.5)
+
+    def _render(self):
+        seq = 0
+        while True:
+            f = self.cam.wait(seq)
+            if f is None or f.seq == seq:
+                continue
+            seq = f.seq
+            img = cv2.flip(f.bgr, 1) if MIRROR_VIEW else f.bgr.copy()
+            r = self.res
+            try:
+                if r.get("people") is not None and self.mode in ("pose", "mirror"):
+                    draw_people(img, r["people"], MIRROR_VIEW, r.get("hl"))
+                    if r.get("hands"):
+                        draw_hands(img, r["hands"], MIRROR_VIEW)
+                elif r.get("dets") is not None and self.mode == "detect":
+                    draw_dets(img, r["dets"], MIRROR_VIEW)
+            except Exception:  # noqa: BLE001 - a bad overlay must never stop the video
+                traceback.print_exc()
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if ok:
                 with self.jpeg_cond:
@@ -172,7 +208,7 @@ class Station:
             return self.jpeg, self.jpeg_seq
 
     def state(self):
-        s = {"mode": self.mode, "fps": round(self.view_fps.fps, 1),
+        s = {"mode": self.mode, "fps": round(self.view_fps.fps, 1), "ai_fps": round(self.infer_fps.fps, 1),
              "infer_ms": round(self.info["infer_ms"], 1), "people": self.info["people"],
              "status": self.status, "stats": telemetry.STATS, "ros": ros_bridge.RATES,
              "ros_on": self.ros.available, "camera": {"kind": self.cam.kind, "name": self.cam.name}}
@@ -183,6 +219,8 @@ class Station:
             s["q"] = {k: round(v, 3) for k, v in self.solver.q.items()}
             s["tracking"] = self.solver.tracking
             s["depth3d"] = self.solver.used_depth
+            s["legs"] = self.solver.legs_visible
+            s["hands_seen"] = self.hands.seen
             s["game"] = self.game.state()
         if self.mode == "ask":
             s["vlm_last"] = self.ask.last
@@ -263,15 +301,29 @@ async def api_ask(req: Request):
     f = ST.cam.latest()
     if f is None:
         return JSONResponse({"error": "no camera frame"}, 503)
-    gen = ST.ask.stream_answer(f.bgr.copy(), question, narrate)
+    img = f.bgr.copy()
     q = queue.Queue()
 
     def pump():
-        try:
-            for chunk in gen:
-                q.put(chunk)
-        except Exception as e:  # noqa: BLE001
-            q.put(f"\n[the vision-language model is not ready: {e}]")
+        # One automatic retry: if the Ollama runner crashed (seen with some VLMs on JetPack 7),
+        # reload the model and ask again before showing an error to the visitor.
+        for attempt in (1, 2):
+            sent = False
+            try:
+                for chunk in ST.ask.stream_answer(img, question, narrate):
+                    sent = True
+                    q.put(chunk)
+                break
+            except Exception as e:  # noqa: BLE001
+                if sent or attempt == 2:
+                    q.put(f"\n[the vision-language model is not ready: {e}]")
+                    break
+                print(f"[ask] VLM error ({e}); reloading and retrying once", flush=True)
+                try:
+                    ST.ask.unload()
+                    ST.ask.warm()
+                except Exception:  # noqa: BLE001
+                    pass
         q.put(None)
 
     threading.Thread(target=pump, daemon=True).start()
@@ -316,7 +368,7 @@ async def ws(sock: WebSocket):
     try:
         while True:
             await sock.send_text(json.dumps(ST.state()))
-            await asyncio.sleep(1 / 20)
+            await asyncio.sleep(1 / 30)
     except (WebSocketDisconnect, RuntimeError):
         pass
 

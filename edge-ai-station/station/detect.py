@@ -28,15 +28,21 @@ class OwlEngine:
         self.encodings = None
         self.prompt = DEFAULT_PROMPT
         self.dets = []
+        self.backend = ""
         self.ms = 0.0
 
     def load(self):
         from nanoowl.owl_predictor import OwlPredictor
-        if not os.path.exists(self.engine):
-            raise RuntimeError(f"NanoOWL engine missing ({self.engine}); run ./setup.sh models")
-        self.predictor = OwlPredictor(self.model_name, image_encoder_engine=self.engine)
+        if os.path.exists(self.engine):
+            self.predictor = OwlPredictor(self.model_name, image_encoder_engine=self.engine)
+            self.backend = "TensorRT"
+        else:
+            # No engine (e.g. TensorRT 11 on JetPack 7.2 dropped the --fp16 flag NanoOWL's
+            # builder uses): run the OWL-ViT image encoder in PyTorch on the GPU instead.
+            self.predictor = OwlPredictor(self.model_name, image_encoder_engine=None)
+            self.backend = "PyTorch"
         self.set_prompt(self.prompt)
-        print("[detect] NanoOWL ready", flush=True)
+        print(f"[detect] NanoOWL ready ({self.backend})", flush=True)
 
     def set_prompt(self, text):
         labels = parse_prompt(text) or parse_prompt(DEFAULT_PROMPT)
