@@ -5,7 +5,7 @@ Five on-device AI demos behind one touch screen, on **any NVIDIA Jetson**: Orin 
 | Tab | What visitors do | Runs on |
 |---|---|---|
 | **Ask the Camera** | Hold the button and ask out loud; the camera answers and can narrate the scene | VLM via Ollama + Whisper + Piper |
-| **Generative AI** | Type or say a prompt and get an image in about a second | SD-Turbo / SDXL-Turbo, 1 step + tiny VAE |
+| **Generative AI** | Type or say a prompt and get an image in seconds | SD-Turbo / SDXL-Turbo (1 step), FLUX.1-schnell on Thor |
 | **Pose** | Live skeletons for everyone in view | YOLO11-pose on TensorRT |
 | **AI Detect** | Name any object; it is boxed with its distance | NanoOWL (OWL-ViT) + RealSense depth |
 | **Robot Mirror** | A robot copies your arms, wrists, fingers, thumb, legs, torso and head; *Strike the Pose* game | pose + hand tracking + depth → IK → ROS 2 `/joint_states` |
@@ -116,7 +116,7 @@ gsettings set org.gnome.desktop.screensaver lock-enabled false
 | `nano` | Orin Nano 4/8 GB, Orin NX 8 GB | moondream ¹ | SD-Turbo | yolo11s-pose @480 | **swap** |
 | `nx` | Orin NX 16 GB | qwen2.5vl:3b | SD-Turbo | yolo11s-pose | resident |
 | `agx` | AGX Orin 32/64 GB | qwen2.5vl:7b | SDXL-Turbo | yolo11m-pose | resident |
-| `thor` | AGX Thor (T5000 / T4000) | qwen2.5vl:7b | SDXL-Turbo | yolo11x-pose | resident |
+| `thor` | AGX Thor (T5000 / T4000) | qwen2.5vl:7b | **FLUX.1-schnell** ² | yolo11x-pose | resident |
 
 - **swap:** the VLM and the image model take turns in memory; opening one of those tabs loads it in a few seconds.
 - **resident:** all five demos stay loaded, so tab switches are instant.
@@ -124,6 +124,12 @@ gsettings set org.gnome.desktop.screensaver lock-enabled false
 Every tier also runs MediaPipe finger tracking (CPU), NanoOWL and Whisper/Piper.
 
 ¹ Qwen2.5-VL-3B needs ~4.4 GB inside Ollama (its vision graph alone is 1.8 GB), which doesn't fit next to the other demos on 8 GB. Moondream2 needs 1.2 GB and runs fully on the GPU. It's prompted in its raw `Question/Answer` format because its Ollama chat template returns empty answers.
+
+² FLUX.1-schnell is a 12B model, a generation ahead of the Turbo models in image quality (faces, hands, readable text). It runs at 4 steps and 768 px. If it can't load, or its warm-up image takes longer than 8 s, the station switches to **SDXL-Turbo** automatically, and the Generative AI tab says why. You can also try it on AGX Orin 64 GB, where it will be slower:
+
+```bash
+STATION_SD=black-forest-labs/FLUX.1-schnell STATION_SD_STEPS=4 STATION_SD_SIZE=768 STATION_SD_FALLBACK=stabilityai/sdxl-turbo ./run.sh
+```
 
 Override any choice:
 
@@ -147,6 +153,14 @@ STATION_CAMERA=webcam STATION_WEBCAM=0 ./run.sh
 - **Ollama:** the installer prints "Unsupported JetPack version" on JetPack 7. That message is harmless: its CUDA 13 backend runs on Thor's GPU. Check with `ollama ps` while Ask the Camera is open; it should say `100% GPU`.
   - Some people see `qwen2.5vl` crash after many requests on Thor. The station reloads the model and retries automatically.
   - If it keeps happening, switch models: `STATION_VLM=gemma3:12b`.
+- **FLUX.1-schnell needs a one-time Hugging Face login.** It's Apache-2.0, but gated, so Hugging Face only asks you to accept its terms.
+  1. Sign in at huggingface.co and open https://huggingface.co/black-forest-labs/FLUX.1-schnell.
+  2. Click **Agree and access repository**.
+  3. Run `.venv/bin/hf auth login` with a *read* token.
+  4. Run `./setup.sh models`. It downloads ~34 GB (only the parts the station uses).
+
+  Without the login, the station runs SDXL-Turbo instead, and `setup.sh` prints these steps.
+- **Image speed on Thor:** the setting is FLUX at 4 steps and 768 px, with an 8 s cap before falling back. This is an estimate until it's measured on the device; `./run.sh logs` prints `ms per image` at startup. To trade quality for speed, use `STATION_SD_SIZE=512`.
 - **ROS 2:** Jazzy (`sudo apt install ros-jazzy-ros-base`). `run.sh` sources it automatically.
 - Thor has no DLA; everything runs on the GPU, and the 14 CPU cores handle finger tracking and speech.
 
@@ -161,6 +175,24 @@ STATION_CAMERA=webcam STATION_WEBCAM=0 ./run.sh
 | AI Detect (NanoOWL TensorRT) | ~13 fps, ~37 ms per frame |
 | Generative AI (SD-Turbo 512²) | 0.5–0.76 s per image, ~9 s to load on tab open |
 | Ask the Camera (moondream) | first word ~0.15–0.2 s when warm, 43–52 tok/s; Piper TTS ~0.3 s |
+
+## Model licences (check before commercial use)
+
+A booth at a trade show is commercial use. Read each licence and decide with whoever handles licensing. These are the licences as published on Hugging Face (checked 2026-11-30):
+
+| Model | Used by | Licence |
+|---|---|---|
+| FLUX.1-schnell | Generative AI on `thor` | Apache-2.0 |
+| SD-Turbo / SDXL-Turbo | Generative AI on `nano` / `nx` / `agx`; fallback on `thor` | Stability AI Community License: free for research, non-commercial and *limited* commercial use; organisations above Stability's revenue threshold need an Enterprise licence |
+| Qwen2.5-VL-7B | Ask the Camera on `agx` / `thor` | Apache-2.0 |
+| Qwen2.5-VL-3B | Ask the Camera on `nx` | Qwen Research License: research and evaluation only; commercial use needs a licence from Alibaba Cloud |
+| moondream2 | Ask the Camera on `nano` | Apache-2.0 |
+| YOLO11-pose (Ultralytics) | Pose, Robot Mirror | AGPL-3.0 (fine for this open-source repo; closed-source use needs an Ultralytics licence) |
+| OWL-ViT (NanoOWL) | AI Detect | Apache-2.0 |
+| MediaPipe hand landmarker | Robot Mirror fingers | Apache-2.0 |
+| faster-whisper, Piper voice, TAESD/TAEF1 | speech, tiny VAEs | MIT |
+
+To avoid the restricted models on a given board, pick a different one, e.g. `STATION_VLM=moondream` or `STATION_VLM=qwen2.5vl:7b` instead of the 3B.
 
 ## Robot Mirror: how it stays smooth
 

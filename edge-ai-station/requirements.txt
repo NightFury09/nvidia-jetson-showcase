@@ -11,6 +11,8 @@ diffusers>=0.30
 transformers<4.50
 accelerate
 safetensors
+sentencepiece          # FLUX T5 tokenizer
+protobuf
 huggingface_hub
 ultralytics
 onnx

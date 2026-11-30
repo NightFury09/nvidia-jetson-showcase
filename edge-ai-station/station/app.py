@@ -235,6 +235,7 @@ class Station:
             s["game"] = self.game.state()
         if self.mode == "ask":
             s["vlm_last"] = self.ask.last
+        s["gen"] = self.gen.info()          # the model actually running (after any fallback)
         if self.mode == "genai":
             s["gen_ms"] = round(self.gen.last_ms)
             s["gen_count"] = self.gen_count
@@ -300,7 +301,10 @@ async def api_genai(req: Request):
         return JSONResponse({"error": "image model is still loading", "status": ST.status["genai"]}, 503)
     jpg, ms = await asyncio.to_thread(ST.gen.generate, prompt)
     ST.gen_count += 1
-    return Response(jpg, media_type="image/jpeg", headers={"X-Gen-Ms": f"{ms:.0f}"})
+    gi = ST.gen.info()
+    return Response(jpg, media_type="image/jpeg",
+                    headers={"X-Gen-Ms": f"{ms:.0f}", "X-Gen-Model": gi["model"],
+                             "X-Gen-Steps": str(gi["steps"]), "X-Gen-Size": str(gi["size"])})
 
 
 @app.post("/api/stt")

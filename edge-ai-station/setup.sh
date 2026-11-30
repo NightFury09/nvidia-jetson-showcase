@@ -55,7 +55,7 @@ check() {
   lsusb 2>/dev/null | grep -qi '8086:0b' && echo "  camera   : Intel RealSense found" \
     || warn "no RealSense on USB right now (plug a D455 into a USB-3 port; a webcam also works)"
   local free_gb; free_gb="$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)"
-  echo "  disk     : ${free_gb} GB free (needs ~15 GB on Orin Nano, ~40 GB on AGX/Thor)"
+  echo "  disk     : ${free_gb} GB free (needs ~15 GB on Orin Nano, ~40 GB on AGX Orin, ~80 GB on Thor)"
   [ "$ok" = 1 ] || { echo; echo "Install the missing packages above, then re-run ./setup.sh"; exit 1; }
 }
 
@@ -88,7 +88,7 @@ deps() {
 models() {
   [ -x "$PY" ] || { echo "run ./setup.sh deps first"; exit 1; }
   local P; P="$("$PY" -m station.device)"
-  get() { echo "$P" | "$PY" -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
+  get() { echo "$P" | "$PY" -c "import json,sys; print(json.load(sys.stdin).get('$1', ''))"; }
   say "device: $(get module)  ->  tier '$(get tier)' ($(get mem_gb) GB)"
 
   say "pose: $(get pose_model) -> TensorRT"
@@ -122,13 +122,39 @@ EOF
     warn "TensorRT $TRT_MAJOR.x: skipping the NanoOWL engine; AI Detect runs the encoder in PyTorch"
   fi
 
-  say "Generative AI: $(get sd_model) + tiny VAE"
-  "$PY" - <<EOF
+  say "Generative AI: $(get sd_model) (+ fallback: $(get sd_fallback))"
+  "$PY" - <<EOF || warn "image model download incomplete; see above"
+import sys
 from huggingface_hub import snapshot_download
-snapshot_download("$(get sd_model)", allow_patterns=["*.json", "*.txt", "*fp16.safetensors"])
-snapshot_download("$(get sd_vae)")
-EOF
+from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+from station.genai import TINY_VAE, family
 
+def patterns(m):
+    if family(m) == "flux":   # diffusers folders only (skips the 24 GB single-file duplicate)
+        return ["model_index.json", "scheduler/*", "text_encoder/*", "text_encoder_2/*",
+                "tokenizer/*", "tokenizer_2/*", "transformer/*", "vae/*"]
+    return ["*.json", "*.txt", "*fp16.safetensors"]
+
+main, vae, fb = "$(get sd_model)", "$(get sd_vae)", "$(get sd_fallback)"
+ok = True
+for m, v in ((fb, TINY_VAE[family(fb)]) if fb not in ("", "None") else (None, None), (main, vae)):
+    if not m:
+        continue
+    try:
+        snapshot_download(m, allow_patterns=patterns(m))
+        snapshot_download(v)
+        print("  ok:", m)
+    except (GatedRepoError, RepositoryNotFoundError) as e:
+        ok = False
+        print(f"""
+  ! {m} needs a (free) Hugging Face login and one click to accept its licence:
+      1. sign in at https://huggingface.co and open https://huggingface.co/{m}
+      2. click "Agree and access repository"
+      3. on this Jetson:  $VENV/bin/hf auth login     (paste a read token)
+      4. re-run:          ./setup.sh models
+    Until then the station uses the fallback model.""")
+sys.exit(0 if ok else 1)
+EOF
   say "speech: whisper $(get whisper) + piper voice"
   "$PY" - <<EOF
 from faster_whisper import WhisperModel

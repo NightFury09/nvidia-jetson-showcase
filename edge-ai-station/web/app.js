@@ -125,7 +125,7 @@ function render() {
   if (mode === "ask") {
     $("askStatus").textContent = statusMsg("vlm", "Vision-language model") || statusMsg("speech", "Speech");
   }
-  if (mode === "genai") $("genStatus").textContent = statusMsg("genai", "Image model");
+  if (mode === "genai") $("genStatus").textContent = statusMsg("genai", "Image model") || (state.gen?.note ? `ℹ Using ${state.gen.model}: ${state.gen.note}` : "");
   if (mode === "mirror") renderMirror();
   if (mode === "platform") renderPlatform();
   gpuHist.push(t.gpu ?? 0); powHist.push(t.power_w ?? 0);
@@ -271,7 +271,8 @@ async function generate(prompt) {
     const url = URL.createObjectURL(await r.blob());
     $("genImg").src = url;
     $("genPh").style.display = "none";
-    $("genMeta").textContent = `${info?.profile.sd_model.split("/")[1]} · 1 step · ${r.headers.get("X-Gen-Ms")} ms on the GPU · ${state.gen_count ?? ""} images today`;
+    const steps = r.headers.get("X-Gen-Steps"), secs = (r.headers.get("X-Gen-Ms") / 1000).toFixed(1);
+    $("genMeta").textContent = `${r.headers.get("X-Gen-Model")} · ${steps} step${steps === "1" ? "" : "s"} · ${r.headers.get("X-Gen-Size")} px · ${secs} s on the GPU · ${(state.gen_count ?? 0) + 1} images today`;
     const th = document.createElement("img"); th.src = url; th.title = prompt; th.onclick = () => { $("genImg").src = url; };
     $("genStrip").prepend(th);
     while ($("genStrip").children.length > 8) $("genStrip").lastChild.remove();
@@ -499,7 +500,7 @@ function renderPlatform() {
   const sp = spec(), p = info.profile, st = state.status || {};
   $("platTitle").textContent = `The platform: NVIDIA ${sp.name}`;
   $("specs").innerHTML = sp.s.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("");
-  const rows = [["Ask the Camera", "c-ask", `${p.vlm} + whisper ${p.whisper}`, st.vlm], ["Generative AI", "c-gen", p.sd_model.split("/")[1], st.genai],
+  const rows = [["Ask the Camera", "c-ask", `${p.vlm} + whisper ${p.whisper}`, st.vlm], ["Generative AI", "c-gen", state.gen?.model || p.sd_model.split("/")[1], st.genai],
     ["Pose", "c-pose", `${p.pose_model} TensorRT`, st.pose], ["AI Detect", "c-det", "NanoOWL OWL-ViT B/32 TensorRT", st.detect],
     ["Robot Mirror", "c-mir", `${p.pose_model} + depth IK + MediaPipe hands → ROS 2`, st.hands === "ready" ? st.pose : st.hands]];
   $("models").innerHTML = rows.map(([n, c, m, s]) => `<div class="${c}"><span>${n}</span><code>${m}</code><small class="${s === "ready" ? "ready" : ""}">${s === "ready" ? "● loaded" : s || "waiting"}</small></div>`).join("");
