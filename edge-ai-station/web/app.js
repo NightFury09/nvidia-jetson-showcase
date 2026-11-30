@@ -33,8 +33,17 @@ setInterval(() => {
 // ------------------------------------------------------------------ live state
 function connect() {
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
-  ws.onmessage = (ev) => { state = JSON.parse(ev.data); render(); };
+  ws.onmessage = (ev) => { state = JSON.parse(ev.data); syncMode(); render(); };
   ws.onclose = () => setTimeout(connect, 1000);
+}
+// The station loads models for the tab it *thinks* is open. After a station restart (or
+// another browser switching tabs) that can differ from what this screen shows, which left
+// e.g. Generative AI waiting forever for a model that was never asked for. Re-assert it.
+let lastSync = 0;
+function syncMode() {
+  if (!state.mode || state.mode === mode || Date.now() - lastSync < 1500) return;
+  lastSync = Date.now();
+  fetch("api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }) });
 }
 
 // ------------------------------------------------------------------ live video
@@ -248,7 +257,16 @@ async function generate(prompt) {
   $("genInput").value = prompt;
   $("genSpin").classList.add("on");
   try {
-    const r = await fetch("api/genai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ prompt }) });
+    let r;
+    // the image model may still be loading onto the GPU (~10 s after opening the tab on
+    // an 8 GB board): wait for it instead of failing the visitor's first prompt
+    for (let tries = 0; ; tries++) {
+      r = await fetch("api/genai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ prompt }) });
+      if (r.status !== 503 || tries >= 45 || mode !== "genai") break;
+      $("genMeta").textContent = "⏳ Loading the image model onto the GPU… your image is next";
+      syncMode();
+      await new Promise((res) => setTimeout(res, 1000));
+    }
     if (!r.ok) throw new Error((await r.json()).error);
     const url = URL.createObjectURL(await r.blob());
     $("genImg").src = url;
