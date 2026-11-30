@@ -145,7 +145,9 @@ EOF
   fi
   "$HERE/run.sh" ollama
   ollama pull "$(get vlm)"
-  say "done -- start with ./run.sh   (full screen on the Jetson's display: ./run.sh kiosk)"
+  say "desktop icon"
+  "$HERE/run.sh" desktop || warn "could not install the desktop icon (run ./run.sh desktop later)"
+  say "done -- double-click 'Edge AI Station' on the Jetson's desktop, or: ./run.sh kiosk"
 }
 
 case "${1:-all}" in

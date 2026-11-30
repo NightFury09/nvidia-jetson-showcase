@@ -65,11 +65,25 @@ It takes 20–40 minutes. Re-running it is safe: finished steps are skipped. `./
 
 ### 4. Run it
 
+**On the Jetson's desktop (no SSH needed):** `setup.sh` puts an **Edge AI Station** icon on the desktop and in the app menu.
+
+- **Double-click it:** starts the station and opens it full screen. The camera demos are ready in about 15 s.
+- **Right-click it:**
+  - **Open in a window:** the same UI in a normal, resizable window.
+  - **Stop the station:** stops everything and closes the window.
+- **Leave full screen:** press **Alt+F4**.
+
+The first time, GNOME may ask you to *Allow Launching*: right-click the icon and choose **Allow Launching**. To reinstall the icon, run `./run.sh desktop`.
+
+**From a terminal (on the Jetson or over SSH):**
+
 ```bash
 ./run.sh            # start the station  ->  http://<jetson-ip>:8020
 ./run.sh kiosk      # full screen on the Jetson's monitor (works from SSH too)
 ./run.sh status     # what's running
-./run.sh stop       # stop everything
+./run.sh window     # same, in a normal window
+./run.sh quit       # stop the station and close its window
+./run.sh stop       # stop the station only
 ./run.sh logs       # follow the log
 ```
 

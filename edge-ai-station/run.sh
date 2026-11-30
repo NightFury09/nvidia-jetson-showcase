@@ -4,7 +4,11 @@
 #   ./run.sh stop       stop the station
 #   ./run.sh status     what is running
 #   ./run.sh logs       follow the log
-#   ./run.sh kiosk      open the UI full-screen on the Jetson's own display
+#   ./run.sh kiosk      open the UI full-screen on the Jetson's own display (works over SSH too)
+#   ./run.sh window     open the UI in a normal window instead
+#   ./run.sh quit       stop the station and close its window
+#   ./run.sh desktop    install the "Edge AI Station" icon (desktop + app menu)
+#   ./run.sh autostart  start station + kiosk automatically at desktop login (booth mode)
 #   ./run.sh ollama     make sure the Ollama server is up (used by setup.sh)
 #   ./run.sh rviz       show the Robot Mirror robot in RViz (ROS 2)
 # Env: STATION_PORT (8020) STATION_TIER (nano|nx|agx) STATION_CAMERA (auto|realsense|webcam|test)
@@ -65,6 +69,80 @@ start() {
   echo "models keep loading in the background; each tab shows its status"
 }
 
+# A dedicated browser profile: the kiosk opens full screen even if a normal Chromium is
+# already open, and "quit" closes only the station's window. (Snap Chromium may only
+# write inside ~/snap/chromium, so the profile lives there when Chromium is a snap.)
+ui_profile() {
+  if [ "$(readlink -f "$(command -v chromium 2>/dev/null)" 2>/dev/null)" = /usr/bin/snap ] || [ -d "$HOME/snap/chromium" ]; then
+    echo "$HOME/snap/chromium/common/edge-ai-station"
+  else
+    echo "$HOME/.cache/edge-ai-station-browser"
+  fi
+}
+
+notify() { command -v notify-send >/dev/null && notify-send -i "$HERE/desktop/edge-ai-station.svg" "Edge AI Station" "$1" 2>/dev/null || true; }
+
+open_ui() {                       # $1 = kiosk | window
+  if [ -z "$(pid_of)" ]; then
+    notify "Starting the station... the camera demos are ready in about 15 seconds."
+    start
+  fi
+  local url="http://localhost:$PORT" prof; prof="$(ui_profile)"
+  for _ in $(seq 40); do curl -s -m 1 -o /dev/null "$url/api/info" && break; sleep 1; done
+  mkdir -p "$prof"
+  local how=(--kiosk); [ "$1" = window ] && how=(--app="$url" --start-maximized)
+  for b in chromium chromium-browser google-chrome; do
+    if command -v "$b" >/dev/null; then
+      pkill -f -- "--user-data-dir=$prof" 2>/dev/null || true; sleep 0.5    # one station window at a time
+      nohup "$b" --user-data-dir="$prof" "${how[@]}" --noerrdialogs --disable-infobars --no-first-run \
+        --password-store=basic --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream \
+        "$url" >"$HERE/kiosk.log" 2>&1 &
+      echo "$1 opened on ${DISPLAY:-$WAYLAND_DISPLAY} -> $url"
+      return 0
+    fi
+  done
+  echo "no Chromium found; open $url in any browser"
+}
+
+install_desktop() {
+  # "Edge AI Station" icon on the desktop and in the app menu: double-click to start the
+  # station full screen; right-click for "Open in a window" / "Stop the station".
+  local apps="$HOME/.local/share/applications" desk; desk="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+  mkdir -p "$apps"
+  cat >"$apps/edge-ai-station.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Edge AI Station
+GenericName=NVIDIA Jetson AI demos
+Comment=Five on-device AI demos + Robot Mirror, full screen (press Alt+F4 to leave)
+Exec=$HERE/run.sh kiosk
+Icon=$HERE/desktop/edge-ai-station.svg
+Terminal=false
+Categories=Utility;
+Keywords=jetson;nvidia;ai;robot;ros;demo;kiosk;
+StartupNotify=true
+Actions=window;stop;
+
+[Desktop Action window]
+Name=Open in a window
+Exec=$HERE/run.sh window
+
+[Desktop Action stop]
+Name=Stop the station
+Exec=$HERE/run.sh quit
+EOF
+  chmod +x "$apps/edge-ai-station.desktop"
+  command -v desktop-file-validate >/dev/null && desktop-file-validate "$apps/edge-ai-station.desktop"
+  if [ -d "$desk" ]; then
+    install -m 755 "$apps/edge-ai-station.desktop" "$desk/edge-ai-station.desktop"
+    # GNOME only runs desktop icons marked trusted (otherwise: right-click > Allow Launching)
+    gio set "$desk/edge-ai-station.desktop" metadata::trusted true 2>/dev/null \
+      || echo "  (on the desktop: right-click the icon > Allow Launching, once)"
+  fi
+  update-desktop-database "$apps" 2>/dev/null || true
+  echo "installed: Edge AI Station icon -> $desk and the app menu"
+}
+
 case "${1:-start}" in
   start) start ;;
   stop) stop ;;
@@ -82,8 +160,8 @@ case "${1:-start}" in
     urdf="$(curl -s "http://127.0.0.1:$PORT/robot.urdf")"
     ros2 run robot_state_publisher robot_state_publisher --ros-args -p robot_description:="$urdf" &
     rviz2 -d "$HERE/ros/mirror.rviz"; kill %1 2>/dev/null ;;
-  kiosk)
-    # Works from the desktop itself or over SSH: finds this user's graphical session.
+  kiosk|window)
+    # Works from the desktop icon, a terminal on the Jetson, or over SSH (finds this user's session).
     if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
       found=""
       for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$USER" '$3==u {print $1}'); do
@@ -106,15 +184,11 @@ case "${1:-start}" in
         exit 1
       fi
     fi
-    [ -n "$(pid_of)" ] || start
-    url="http://localhost:$PORT"
-    for _ in $(seq 30); do curl -s -m 1 -o /dev/null "$url/api/info" && break; sleep 1; done
-    for b in chromium chromium-browser google-chrome; do
-      command -v "$b" >/dev/null && { nohup "$b" --kiosk --noerrdialogs --disable-infobars --no-first-run \
-        --password-store=basic --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream \
-        "$url" >"$HERE/kiosk.log" 2>&1 & echo "kiosk opened on ${DISPLAY:-$WAYLAND_DISPLAY} -> $url"; exit 0; }
-    done
-    echo "no chromium found; open $url" ;;
+    open_ui "${1}" ;;
+  quit)
+    stop
+    pkill -f -- "--user-data-dir=$(ui_profile)" 2>/dev/null && echo "closed the station window" || true ;;
+  desktop) install_desktop ;;
   autostart)
     # start station + full-screen UI whenever this user logs into the desktop
     mkdir -p "$HOME/.config/autostart"
@@ -127,5 +201,5 @@ X-GNOME-Autostart-enabled=true
 EOF
     echo "autostart installed: ~/.config/autostart/edge-ai-station.desktop"
     echo "(remove that file to undo)" ;;
-  *) echo "usage: $0 [start|stop|status|logs|kiosk|autostart|rviz|ollama]"; exit 2 ;;
+  *) echo "usage: $0 [start|stop|status|logs|kiosk|window|quit|desktop|autostart|rviz|ollama]"; exit 2 ;;
 esac
