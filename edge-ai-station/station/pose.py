@@ -237,7 +237,7 @@ FINGER_MAX = 1.5                       # rad of curl for a closed fist
 LIMITS = {"shoulder_pitch": (-1.0, 3.1), "shoulder_roll": (-0.3, 2.6),
           "shoulder_yaw": (-1.6, 1.6), "elbow": (0.0, 2.5),
           "hip_pitch": (-0.6, 1.9), "hip_roll": (-0.3, 0.9), "knee": (0.0, 2.2),
-          "torso_yaw": (-0.8, 0.8), "head_yaw": (-1.0, 1.0), "head_pitch": (-0.5, 0.5),
+          "torso_yaw": (-1.3, 1.3), "head_yaw": (-1.0, 1.0), "head_pitch": (-0.5, 0.5),
           "wrist_roll": (-2.4, 2.4), "wrist_pitch": (-1.0, 1.2), "thumb_spread": (0.0, 1.2),
           **{f: (0.0, FINGER_MAX) for f in FINGER_JOINTS}}
 
@@ -375,7 +375,7 @@ class OneEuro:
 
 
 # per-joint smoothing: (min_cutoff Hz, beta, deadband rad, max speed rad/s)
-TUNE = {"torso_yaw": (0.4, 0.3, 0.04, 2.5), "head_yaw": (0.7, 0.4, 0.035, 4.0),
+TUNE = {"torso_yaw": (0.3, 0.3, 0.05, 2.5), "head_yaw": (0.7, 0.4, 0.035, 4.0),
         "head_pitch": (0.5, 0.3, 0.035, 3.0), "arm": (1.2, 0.8, 0.02, 7.0),
         "wrist": (0.8, 0.5, 0.04, 6.0), "leg": (0.6, 0.3, 0.03, 5.0),
         "finger": (1.0, 0.5, 0.05, 8.0)}
@@ -404,7 +404,6 @@ class MirrorSolver:
         self.q = {n: NEUTRAL.get(n.split("_", 1)[1], 0.0) for n in JOINT_NAMES}
         self.filters = {n: OneEuro(*_tune(n)[:2]) for n in JOINT_NAMES}
         self.kp_filter = OneEuro(1.5, 0.05)        # image-space keypoint smoothing (pixels)
-        self.z_filter = OneEuro(1.0, 0.2)          # per-keypoint depth smoothing (metres)
         self.last_seen = {n: 0.0 for n in JOINT_NAMES}
         self.target = None          # index into the current people list
         self.lock_box = None
@@ -415,6 +414,10 @@ class MirrorSolver:
         self.sideways = False
         self.kp = None              # smoothed keypoints of the mirrored person
         self.z0, self.z0_t = None, 0.0   # filtered chest distance
+        self.sw3 = None             # this visitor's real shoulder width (m), learned while facing
+        self.X_held = None          # last clean shoulder-line direction (torso turn)
+        self.L = {}                 # this visitor's limb lengths (m), refined from depth
+        self.debug = {}
         self._t = time.time()
 
     # ------------------------------------------------------------- who to mirror
@@ -451,11 +454,54 @@ class MirrorSolver:
             return -z[2] if z is not None else abs(kp[LSH, 0] - kp[RSH, 0]) / 1000.0
         best = max(ok, key=key)
         self.kp_filter.reset()
-        self.z_filter.reset()
         self.z0 = None
+        self.sw3, self.L, self.X_held = None, {}, None
         return best
 
     # -------------------------------------------------------------------- update
+    @staticmethod
+    def _near_arm(pt, xy, conf, radius):
+        """Is image point pt on (or right next to) either arm -- shoulder, elbow, wrist?"""
+        for chain in ((LSH, LEL, LWR), (RSH, REL, RWR)):
+            for a, b in zip(chain, chain[1:]):
+                if conf[a] < KP_CONF or conf[b] < KP_CONF:
+                    continue
+                A, Bp = xy[a], xy[b]
+                ab = Bp - A
+                tt = float(np.clip(np.dot(pt - A, ab) / max(np.dot(ab, ab), 1e-6), 0, 1))
+                if a != chain[0] or tt > 0.25:          # the shoulder end itself is allowed
+                    if np.linalg.norm(A + tt * ab - pt) < radius:
+                        return True
+        return False
+
+    @staticmethod
+    def _chest_depth(frame, xy, win):
+        """Chest distance: the FAR part of the depth in a window on the chest. An arm held in
+        front of the chest is nearer; the chest is what's behind it."""
+        if frame.depth is None:
+            return None
+        h, w = frame.depth.shape
+        u, v = int(round(xy[0])), int(round(xy[1]))
+        if not (0 <= u < w and 0 <= v < h):
+            return None
+        patch = frame.depth[max(0, v - win):v + win + 1, max(0, u - win):u + win + 1]
+        good = patch[(patch > 0.3) & (patch < 8.0)]
+        if good.size < 8:
+            return None
+        near_body = good[good < np.percentile(good, 90) + 0.05]     # drop background leaks
+        return float(np.percentile(near_body, 75)) if near_body.size else None
+
+    def _limb_lengths(self, sw3):
+        """Limb lengths for this visitor: anthropometric ratios to shoulder (joint-to-joint)
+        width to start, then refined from clean depth measurements."""
+        floor = {"upper": 0.72 * sw3, "fore": 0.6 * sw3, "thigh": 1.0 * sw3, "shin": 0.95 * sw3}
+        for k, v in floor.items():
+            if k not in self.L:
+                self.L[k] = v
+            self.L[k] = float(np.clip(self.L[k] * 0.9985, v, 1.6 * v))   # slow decay, sane range
+        self.L["arm"] = self.L["upper"] + self.L["fore"]
+        return self.L
+
     def _relax(self, now, names=None):
         for n in names or self.q:
             if now - self.last_seen[n] > self.HOLD_S:
@@ -488,41 +534,142 @@ class MirrorSolver:
             xy[low] = self.kp[low, :2]
         self.kp = np.column_stack([xy, conf])
 
-        # ---- lift to 3-D with depth, rejecting outliers
+        # ---- 3-D lift ---------------------------------------------------------
         fx = frame.intr[0] if frame.intr else 600.0
         cx, cy = (frame.intr[2], frame.intr[3]) if frame.intr else (frame.bgr.shape[1] / 2, frame.bgr.shape[0] / 2)
+
+        def P(u, v, zz):
+            return np.array([(u - cx) * zz / fx, (v - cy) * zz / fx, zz])
+
+        def ray(i):
+            return np.array([(xy[i, 0] - cx) / fx, (xy[i, 1] - cy) / fx, 1.0])
+
         # Reference distance = the chest, not the shoulders: shoulder keypoints sit on the
         # body outline, so their depth often hits the wall behind the visitor.
         msh = (xy[LSH] + xy[RSH]) / 2
-        sw = float(np.linalg.norm(xy[LSH] - xy[RSH]))
-        chest_xy = ((xy[LHIP] + xy[RHIP]) / 2 * 0.3 + msh * 0.7) if conf[LHIP] > KP_CONF and conf[RHIP] > KP_CONF \
-            else msh + np.array([0.0, 0.35 * sw])
-        chest = frame.point(chest_xy[0], chest_xy[1], win=max(4, int(sw * 0.12)))
-        if chest is not None and (self.z0 is None or abs(chest[2] - self.z0) < 0.5 or now - self.z0_t > 0.5):
-            self.z0 = chest[2] if self.z0 is None else self.z0 + 0.35 * (chest[2] - self.z0)
+        sw_px = float(np.linalg.norm(xy[LSH] - xy[RSH]))
+        hips_seen = conf[LHIP] > KP_CONF and conf[RHIP] > KP_CONF
+        chest_xy = ((xy[LHIP] + xy[RHIP]) / 2 * 0.3 + msh * 0.7) if hips_seen else msh + np.array([0.0, 0.35 * sw_px])
+        zc = self._chest_depth(frame, chest_xy, max(5, int(sw_px * 0.15)))
+        if zc is not None and (self.z0 is None or abs(zc - self.z0) < 0.5 or now - self.z0_t > 0.5):
+            self.z0 = zc if self.z0 is None else self.z0 + 0.35 * (zc - self.z0)
             self.z0_t = now
+        # depth is "live" if the chest was measured recently; the distance itself is HELD for
+        # as long as we track this visitor (an arm reaching at the camera covers the chest --
+        # dropping to a default distance there would scale every limb wrongly)
         self.used_depth = self.z0 is not None and now - self.z0_t < 1.0
-        z0 = self.z0 if self.used_depth else 2.0
-        z = np.full(17, z0)
-        if self.used_depth:
-            for i in range(17):
-                if conf[i] < KP_CONF:
-                    continue
-                u, v = xy[i]
-                if i in (LSH, RSH):                 # step 15 % inwards, off the silhouette edge
-                    u, v = (u, v) + (msh - (u, v)) * 0.3
-                p = frame.point(u, v, win=3)
-                if p is not None:
-                    # a hand can be ~0.7 m in front of the shoulders, never far behind them;
-                    # anything else is depth leaking past the limb onto the background
-                    d = p[2] - z0
-                    z[i] = z0 + (d if -0.75 < d < 0.3 else 0.0)
-            z = self.z_filter(z, now)
-        pts = {i: np.array([(xy[i, 0] - cx) * z[i] / fx, (xy[i, 1] - cy) * z[i] / fx, z[i]])
-               for i in range(17) if conf[i] >= KP_CONF}
+        z0 = self.z0 if self.z0 is not None else 2.0
 
-        # ---- body frame from shoulders (+ hips when visible), in camera coords
-        X = _unit(pts[LSH] - pts[RSH])                         # person's left
+        def meas_z(i, win=3):
+            """Measured depth of keypoint i, or None when missing (e.g. a hand closer than the
+            camera's ~0.5 m minimum range) or implausible (leaked onto the background)."""
+            if not self.used_depth or conf[i] < KP_CONF:
+                return None
+            p = frame.point(xy[i, 0], xy[i, 1], win=win)
+            if p is None or not (-0.9 < p[2] - z0 < 0.35):
+                return None
+            return float(p[2])
+
+        # ---- shoulder line (torso turn). Depth is sampled 25 % in from each shoulder, on
+        # the chest; the turn comes from where those samples really are in 3-D.
+        X, yaw_src = None, "none"
+        if self.used_depth:
+            sl, sr = xy[LSH] + (msh - xy[LSH]) * 0.25, xy[RSH] + (msh - xy[RSH]) * 0.25
+            arm_r = max(6.0, 0.07 * fx / z0)            # an arm is ~7 cm thick: its radius in px
+            if self._near_arm(sl, xy, conf, arm_r) or self._near_arm(sr, xy, conf, arm_r):
+                # an arm is in front of the chest sample: its depth would read as a big turn
+                if self.X_held is not None:
+                    X, yaw_src = self.X_held, "held (arm over chest)"
+            else:
+                pl, pr = frame.point(sl[0], sl[1], win=4), frame.point(sr[0], sr[1], win=4)
+                if pl is not None and pr is not None and abs(pl[2] - z0) < 0.25 and abs(pr[2] - z0) < 0.25:
+                    v = pl - pr
+                    if np.linalg.norm(v[[0, 2]]) > 0.04:
+                        X, yaw_src = _unit(v), "depth"
+                        self.X_held = X
+                elif self.X_held is not None:
+                    X, yaw_src = self.X_held, "held (no clean depth)"
+        sw_flat = sw_px * z0 / fx                          # shoulder width as seen, metres
+        d2 = xy[LSH] - xy[RSH]
+        # their real shoulder width = the widest it has looked (a turned body only looks
+        # narrower); slow decay so a new visitor of a different size takes over
+        if X is None or abs(X[2]) < 0.25:
+            self.sw3 = float(np.clip(max(sw_flat, (self.sw3 or sw_flat) * 0.9985), 0.22, 0.6))
+        sw3 = self.sw3 or float(np.clip(sw_flat, 0.3, 0.5))
+        if X is None:                                      # no depth: turn from foreshortening
+            ratio = float(np.clip(sw_flat / sw3, 0.0, 1.0))
+            mag = math.acos(ratio) if ratio < 0.93 else 0.0
+            sign = 1.0
+            if conf[NOSE] > KP_CONF:                       # the face points the way they turned
+                sign = 1.0 if xy[NOSE, 0] - msh[0] > 0 else -1.0
+            X = np.array([math.cos(mag) * np.sign(d2[0] or 1.0), d2[1] / max(sw_px, 1.0) * math.cos(mag), sign * math.sin(mag)])
+            X, yaw_src = _unit(X), "foreshortening"
+        mid = P(msh[0], msh[1], z0)
+        pts = {LSH: mid + X * sw3 / 2, RSH: mid - X * sw3 / 2}
+        for i in (NOSE, LEYE, REYE, LEAR, REAR, LHIP, RHIP):
+            if conf[i] >= KP_CONF:
+                zi = meas_z(i)
+                pts[i] = P(xy[i, 0], xy[i, 1], zi if zi is not None else z0)
+
+        # ---- limbs: known-length lift. The joint lies on its camera ray at limb-length L
+        # from its parent; that leaves two answers (nearer / farther). Depth picks one; with
+        # no usable depth, nearer -- people reach towards the camera, not behind themselves.
+        L = self._limb_lengths(sw3)
+        dbg = {}
+
+        def lift(parent, i, length, key):
+            r = ray(i)
+            # the limb's length as it appears in the image plane (at the parent's distance);
+            # a limb in that plane shows its true length, so the longest view is the real one
+            planar = float(np.linalg.norm(P(xy[i, 0], xy[i, 1], parent[2]) - parent))
+            if key in self.L and planar > self.L[key]:
+                self.L[key] = min(planar, self.L[key] * 1.15)
+                length = self.L[key]
+            rr, ra, c = r @ r, r @ parent, parent @ parent - length * length
+            disc = ra * ra - rr * c
+            zm = meas_z(i)
+            if disc <= 0:                                  # looks longer than L: L too short
+                t = ra / rr
+                self.L[key] = min(self.L[key] * 1.02, 0.75)
+                how = "stretch"
+            else:
+                sq = math.sqrt(disc)
+                t_near, t_far = (ra - sq) / rr, (ra + sq) / rr
+                seg = np.linalg.norm(P(xy[i, 0], xy[i, 1], zm) - parent) if zm is not None else 0.0
+                if zm is not None and 0.6 * length < seg < 1.35 * length:
+                    # good, plausible depth: it is the measurement -- use it as is, and let it
+                    # correct this visitor's limb length (both ways)
+                    self.L[key] = float(np.clip(0.95 * self.L[key] + 0.05 * seg, 0.15, 0.75))
+                    dbg[key + ":" + str(i)] = "depth"
+                    return P(xy[i, 0], xy[i, 1], zm)
+                if zm is not None:              # depth present but implausible: pick the side
+                    t = t_near if abs(t_near - zm) <= abs(t_far - zm) else t_far
+                    how = "length, side from depth"
+                elif planar >= 0.88 * length:              # (almost) in the image plane
+                    t, how = ra / rr, "in-plane (no depth)"
+                else:
+                    t, how = t_near, "near (no depth)"
+            dbg[key + ":" + str(i)] = how
+            return t * r
+
+        for shi, eli, wri in ((LSH, LEL, LWR), (RSH, REL, RWR)):
+            A = pts[shi]
+            if conf[eli] >= KP_CONF:
+                pts[eli] = lift(A, eli, L["upper"], "upper")
+                if conf[wri] >= KP_CONF:
+                    pts[wri] = lift(pts[eli], wri, L["fore"], "fore")
+            elif conf[wri] >= KP_CONF:
+                # elbow hidden behind the forearm (pointing at the camera): straight arm
+                W = lift(A, wri, L["upper"] + L["fore"], "arm")
+                pts[wri], pts[eli] = W, A + (W - A) * L["upper"] / (L["upper"] + L["fore"])
+                dbg["elbow-hidden:" + str(eli)] = "straight arm"
+        for hi, ki, ai in ((LHIP, LKNEE, LANK), (RHIP, RKNEE, RANK)):
+            if hi in pts and conf[ki] >= KP_CONF:
+                pts[ki] = lift(pts[hi], ki, L["thigh"], "thigh")
+                if conf[ai] >= KP_CONF:
+                    pts[ai] = lift(pts[ki], ai, L["shin"], "shin")
+
+        # ---- body frame from the shoulder line (+ hips when visible), camera coords
         mid_sh = (pts[LSH] + pts[RSH]) / 2
         hips = LHIP in pts and RHIP in pts
         up0 = _unit(mid_sh - (pts[LHIP] + pts[RHIP]) / 2) if hips else np.array([0, -1.0, 0])
@@ -531,7 +678,10 @@ class MirrorSolver:
         B = np.stack([X, Y, Z])                                # camera -> body
 
         raw = {}
-        raw["torso_yaw"] = -0.8 * math.atan2(float(X[2]), float(X[0]))   # mirror turns the other way
+        person_yaw = math.atan2(float(X[2]), float(X[0]))
+        raw["torso_yaw"] = -person_yaw                          # mirror image turns the other way
+        self.debug = {"z0": round(z0, 2), "yaw_deg": round(math.degrees(person_yaw)), "yaw_from": yaw_src,
+                      "shoulder_m": round(sw3, 3), "lengths": {k: round(v, 3) for k, v in L.items()}, "lift": dbg}
         if NOSE in pts and (LEAR in pts or REAR in pts):
             ears = [pts[i] for i in (LEAR, REAR) if i in pts]
             d = B @ (pts[NOSE] - sum(ears) / len(ears))

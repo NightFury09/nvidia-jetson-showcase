@@ -230,6 +230,7 @@ class Station:
             s["legs"] = self.solver.legs_visible
             s["hands_seen"] = self.hands.seen
             s["sideways"] = self.solver.sideways
+            s["mirror_debug"] = self.solver.debug       # measured turn, limb lengths, depth vs length lift
             if self.hands.ready:
                 s["hands_hz"] = self.hands.rates()
             s["game"] = self.game.state()
