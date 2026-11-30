@@ -168,7 +168,7 @@ When ROS 2 is installed, `run.sh` sources it and the station publishes:
 
 | Topic | Type | |
 |---|---|---|
-| `/joint_states` | `sensor_msgs/JointState` | 39 Robot Mirror joints (torso, head, arms, legs, fingers), ~30 Hz |
+| `/joint_states` | `sensor_msgs/JointState` | 27 Robot Mirror joints (torso, head, arms, legs, fingers), ~30 Hz |
 | `/edge_ai/people` | `std_msgs/String` (JSON) | pose keypoints |
 | `/edge_ai/detections` | `std_msgs/String` (JSON) | NanoOWL label, score, distance |
 | `/edge_ai/caption` | `std_msgs/String` | the VLM's last answer |
