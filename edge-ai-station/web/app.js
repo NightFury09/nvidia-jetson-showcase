@@ -407,10 +407,18 @@ function lerpQ(target) {
   for (const k in target) shown[k] = (shown[k] ?? target[k]) + (target[k] - (shown[k] ?? target[k])) * a;
   return shown;
 }
+// ?demo=wave poses the robot without a visitor (posters, screenshots, testing the model)
+const DEMO_POSES = {
+  wave: { left_shoulder_roll: 1.35, left_shoulder_yaw: 1.5, left_elbow: 1.6, left_wrist_roll: 0, left_thumb_spread: 1.0,
+          left_thumb: 0, left_index: 0, left_middle: 0, left_ring: 0, left_pinky: 0,
+          right_shoulder_roll: 0.15, right_elbow: 0.25, head_yaw: 0.15 },
+};
+const demoPose = DEMO_POSES[new URLSearchParams(location.search).get("demo")];
 (function loop() {
   requestAnimationFrame(loop);
   if (mode !== "mirror" || !robot) return;
-  if (state.q) pose(robot, lerpQ(state.q));
+  if (demoPose) pose(robot, demoPose);
+  else if (state.q) pose(robot, lerpQ(state.q));
   robot.root.rotation.y = 0;                     // never move on its own: only mirror the visitor
   ghost.root.visible = !!state.game?.active;
   if (state.game?.target) pose(ghost, state.game.target);

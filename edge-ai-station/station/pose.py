@@ -633,14 +633,14 @@ POSES = [
     ("Touchdown!", {"pitch": 3.0, "roll": 0.15, "elbow": 0.1}, None),
     ("Airplane", {"pitch": 0.0, "roll": 1.55, "elbow": 0.05}, None),
     ("Zombie", {"pitch": 1.55, "roll": 0.05, "elbow": 0.05}, None),
-    ("Strongman", {"pitch": 0.0, "roll": 1.5, "elbow": 1.55, "yaw": -1.55}, None),
-    ("Wave hello", {"pitch": 0.0, "roll": 1.45, "elbow": 1.5, "yaw": -1.5},
+    ("Strongman", {"pitch": 0.0, "roll": 1.5, "elbow": 1.55, "yaw": 1.55}, None),
+    ("Wave hello", {"pitch": 0.0, "roll": 1.45, "elbow": 1.5, "yaw": 1.5},
      {"pitch": 0.0, "roll": 0.05, "elbow": 0.05}),
     ("Point the way", {"pitch": 0.0, "roll": 1.55, "elbow": 0.05},
      {"pitch": 0.0, "roll": 0.05, "elbow": 0.05}),
     ("Superhero", {"pitch": 3.0, "roll": 0.2, "elbow": 0.05},
      {"pitch": 0.0, "roll": 0.05, "elbow": 0.05}),
-    ("Hands on hips", {"pitch": -0.2, "roll": 0.7, "elbow": 1.7, "yaw": 1.2}, None),
+    ("Hands on hips", {"pitch": -0.24, "roll": 0.59, "elbow": 1.19, "yaw": -1.69}, None),
     ("Robot arms", {"pitch": 0.1, "roll": 0.1, "elbow": 1.55}, None),
 ]
 ROUND_S = 45.0
