@@ -75,11 +75,49 @@ case "${1:-start}" in
     ros2 run robot_state_publisher robot_state_publisher --ros-args -p robot_description:="$urdf" &
     rviz2 -d "$HERE/ros/mirror.rviz"; kill %1 2>/dev/null ;;
   kiosk)
+    # Works from the desktop itself or over SSH: finds this user's graphical session.
+    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      found=""
+      for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$USER" '$3==u {print $1}'); do
+        eval "$(loginctl show-session "$s" -p Type -p Display -p State | sed 's/^/S_/')"
+        if [ "${S_Type:-}" = x11 ] && [ -n "${S_Display:-}" ]; then
+          export DISPLAY="$S_Display"; found=1
+          for xa in "/run/user/$(id -u)/gdm/Xauthority" "$HOME/.Xauthority"; do [ -f "$xa" ] && export XAUTHORITY="$xa"; done
+          break
+        elif [ "${S_Type:-}" = wayland ]; then
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY=wayland-0; found=1; break
+        fi
+      done
+      if [ -z "$found" ]; then
+        echo "No desktop session for '$USER' on this Jetson's screen (it is at the login screen)."
+        echo "  1) Log in on the Jetson's own screen, then run ./run.sh kiosk again (from there or SSH)."
+        echo "  2) For the booth, make it start by itself on power-up:"
+        echo "       ./run.sh autostart        # launch station + kiosk at desktop login"
+        echo "       sudo sed -i 's/^#\\?\\s*AutomaticLoginEnable.*/AutomaticLoginEnable = true/; s/^#\\?\\s*AutomaticLogin =.*/AutomaticLogin = $USER/' /etc/gdm3/custom.conf"
+        echo "  Meanwhile the UI is reachable from any device: http://$(hostname -I | awk '{print $1}'):$PORT"
+        exit 1
+      fi
+    fi
+    [ -n "$(pid_of)" ] || start
     url="http://localhost:$PORT"
+    for _ in $(seq 30); do curl -s -m 1 -o /dev/null "$url/api/info" && break; sleep 1; done
     for b in chromium chromium-browser google-chrome; do
-      command -v "$b" >/dev/null && exec "$b" --kiosk --noerrdialogs --disable-infobars \
-        --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream "$url"
+      command -v "$b" >/dev/null && { nohup "$b" --kiosk --noerrdialogs --disable-infobars --no-first-run \
+        --password-store=basic --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream \
+        "$url" >"$HERE/kiosk.log" 2>&1 & echo "kiosk opened on ${DISPLAY:-$WAYLAND_DISPLAY} -> $url"; exit 0; }
     done
     echo "no chromium found; open $url" ;;
-  *) echo "usage: $0 [start|stop|status|logs|kiosk|ollama]"; exit 2 ;;
+  autostart)
+    # start station + full-screen UI whenever this user logs into the desktop
+    mkdir -p "$HOME/.config/autostart"
+    cat >"$HOME/.config/autostart/edge-ai-station.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Edge AI Station
+Exec=bash -c 'sleep 8; "$HERE/run.sh" kiosk'
+X-GNOME-Autostart-enabled=true
+EOF
+    echo "autostart installed: ~/.config/autostart/edge-ai-station.desktop"
+    echo "(remove that file to undo)" ;;
+  *) echo "usage: $0 [start|stop|status|logs|kiosk|autostart|rviz|ollama]"; exit 2 ;;
 esac

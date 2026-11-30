@@ -21,6 +21,22 @@ cd edge-ai-station
 ./run.sh kiosk      # full-screen UI on the Jetson's own display
 ```
 
+`kiosk` also works over SSH, but someone must be **logged into the Jetson's desktop**: it can't draw on the login screen.
+
+### Booth mode (power on → demo running)
+
+```bash
+./run.sh autostart   # station + kiosk start at desktop login
+sudo sed -i 's/^#\?\s*AutomaticLoginEnable.*/AutomaticLoginEnable = true/; s/^#\?\s*AutomaticLogin =.*/AutomaticLogin = rptech/' /etc/gdm3/custom.conf
+```
+
+Optional, on the booth unit only: keep the screen from blanking or locking during the show.
+
+```bash
+gsettings set org.gnome.desktop.session idle-delay 0
+gsettings set org.gnome.desktop.screensaver lock-enabled false
+```
+
 Plug an **Intel RealSense D455** into a USB-3 port. A USB webcam also works (no depth, so Robot Mirror runs in 2-D), and without any camera a test card keeps the UI usable.
 
 ## Runs on any Jetson: the model tiers
