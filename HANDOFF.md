@@ -8,7 +8,7 @@ The chat that built this won't be reachable for a few days. Everything needed to
 - Thor support: JetPack 7 detection, PyTorch fallbacks, and FLUX.1-schnell for Generative AI (falls back to SDXL-Turbo).
 - Desktop launcher (`./run.sh desktop`), the any-Jetson setup guide (`edge-ai-station/README.md`), and the signage PDF (`edge-ai-station/signage/`).
 
-## In progress: branch `depth-calibration` (NOT merged)
+## Robot Mirror depth calibration: merged into `main` (2026-11-30), live check still to do
 **Problem:** with the RealSense, pointing at the camera made the robot's forearm hang down instead of reaching forward, and turning the body barely registered.
 
 **Fix on the branch** (`station/pose.py`, `MirrorSolver.update`):
@@ -30,11 +30,10 @@ The chat that built this won't be reachable for a few days. Everything needed to
 - The one live take was at 0.55–1.0 m, too close for depth on a pointing hand. It also showed the turn reading jumping when an arm crossed the chest; that's now fixed but untested live.
 - The second take didn't record (the station screen was on the Ask the Camera tab).
 
-**To finish:**
-1. Check out the branch on the Nano: `cd ~/nvidia-jetson-showcase && git fetch && git checkout depth-calibration`.
-2. Restart: `cd edge-ai-station && ./run.sh`.
-3. Open the **Robot Mirror** tab. Stand **1.5–2 m** from the D455 and try: right arm pointing at the camera, left arm, both arms forward, turn left, turn right.
-4. If the robot matches, fast-forward `main` to the branch. Otherwise, read `mirror_debug` (it shows which joints came from depth vs the length method).
+**To finish (the live check):**
+1. On the Nano: `cd ~/nvidia-jetson-showcase && git checkout main && git pull && cd edge-ai-station && ./run.sh`.
+2. Open the **Robot Mirror** tab. Stand **1.5–2 m** from the D455 and try: right arm pointing at the camera, left arm, both arms forward, turn left, turn right.
+3. If something is off, read `mirror_debug` in the WebSocket state (it shows which joints came from depth vs the length method). The previous solver is `main` at commit `87d0428`, if you need to compare.
 
 ## Next steps on Jetson AGX Thor
 1. Accept the FLUX.1-schnell terms at https://huggingface.co/black-forest-labs/FLUX.1-schnell (free Hugging Face account).
@@ -52,6 +51,6 @@ The chat that built this won't be reachable for a few days. Everything needed to
 
 ## Housekeeping
 - On GitHub, set the default branch to `main` (Settings → General).
-- Delete the merged branches when convenient: `edge-ai-station`, `fix-tab-sync`, `desktop-launcher`, `flux-mode`.
+- Delete the merged branches when convenient: `edge-ai-station`, `fix-tab-sync`, `desktop-launcher`, `flux-mode`, `depth-calibration`.
 - The Nano's GitHub token can't open PRs on this repo; merges so far were fast-forwards of `main`.
 - **Licences:** see the "Model licences" table in `edge-ai-station/README.md`. SD/SDXL-Turbo and Qwen2.5-VL-3B have commercial-use limits; the Thor tier's models are Apache-2.0.
