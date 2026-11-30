@@ -235,6 +235,17 @@ telemetry.start()
 app = FastAPI(title="Edge AI Station")
 
 
+@app.middleware("http")
+async def no_stale_ui(request: Request, call_next):
+    """Make browsers re-check the UI files on every load (cheap: 304 via ETag when unchanged).
+    Without this, Chrome guesses a cache lifetime and keeps showing an old app.js after an update."""
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.get("/api/info")
 def info():
     return {"profile": PROF, "joints": JOINT_NAMES, "dims": DIMS}
