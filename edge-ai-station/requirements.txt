@@ -1,0 +1,19 @@
+# torch / torchvision come from the JetPack wheel index (see setup.sh), not PyPI
+numpy<2
+fastapi
+uvicorn[standard]
+python-multipart
+pyrealsense2
+opencv-python-headless<4.11
+pillow
+requests
+diffusers>=0.30
+transformers<4.50
+accelerate
+safetensors
+huggingface_hub
+ultralytics
+onnx
+onnxslim
+faster-whisper
+piper-tts

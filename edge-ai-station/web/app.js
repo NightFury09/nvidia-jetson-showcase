@@ -1,0 +1,408 @@
+import * as THREE from "./vendor/three.module.min.js";
+
+const $ = (id) => document.getElementById(id);
+const IDLE_MS = 75_000;                       // back to the attract loop after this
+let state = {}, info = null, mode = "mirror";
+
+// ------------------------------------------------------------------ tabs + idle
+function setMode(m, fromUser = true) {
+  mode = m;
+  document.body.dataset.mode = m;
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  if (fromUser) fetch("api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode: m }) });
+  if (m === "mirror") resizeRobot();
+  if (m !== "ask") narrate(false);
+}
+document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+
+let lastTouch = Date.now();
+function goIdle() { document.body.classList.add("idle"); setMode("mirror"); }
+addEventListener("pointerdown", (e) => {
+  lastTouch = Date.now();
+  if (document.body.classList.contains("idle")) {
+    document.body.classList.remove("idle");
+    if (e.target.closest(".attract")) e.preventDefault();
+  }
+}, true);
+setInterval(() => {
+  const busy = state.game?.active || recording || narrating;
+  if (busy) lastTouch = Date.now();
+  if (!document.body.classList.contains("idle") && Date.now() - lastTouch > IDLE_MS) goIdle();
+}, 2000);
+
+// ------------------------------------------------------------------ live state
+function connect() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.onmessage = (ev) => { state = JSON.parse(ev.data); render(); };
+  ws.onclose = () => setTimeout(connect, 1000);
+}
+
+const STATUS_TEXT = {
+  waiting: "waiting", loading: "loading model…", ready: "ready",
+};
+function statusMsg(key, label) {
+  const s = state.status?.[key] || "waiting";
+  if (s === "ready") return "";
+  if (s.startsWith("error")) return `⚠ ${label}: ${s.slice(7)}`;
+  return `⏳ ${label} ${s === "loading" ? "is loading onto the GPU…" : "loads when you open this tab"}`;
+}
+
+let gpuHist = [], powHist = [], echoT = 0;
+function render() {
+  const t = state.stats || {};
+  $("tGpu").textContent = `${t.gpu ?? 0}%`;
+  $("tPow").textContent = `${(t.power_w ?? 0).toFixed(1)} W`;
+  $("tRam").textContent = t.ram_total ? `${(t.ram_used / 1024).toFixed(1)}/${(t.ram_total / 1024).toFixed(0)} GB` : "–";
+  $("tTmp").textContent = `${Math.round(t.temp_c ?? 0)}°C`;
+  const js = state.ros?.["/joint_states"];
+  $("tRos").textContent = state.ros_on ? (js ? `${Math.round(js)} Hz` : "on") : "off";
+
+  const cam = state.camera || {};
+  const hud = [`<span><b>${state.fps ?? 0}</b> fps</span>`];
+  if (state.infer_ms) hud.push(`<span>AI <b>${state.infer_ms}</b> ms</span>`);
+  if (cam.kind === "realsense") hud.push(`<span>📷 ${cam.name} + depth</span>`);
+  else if (cam.kind) hud.push(`<span>📷 ${cam.kind === "test" ? "no camera" : cam.name}</span>`);
+  $("hud").innerHTML = hud.join("");
+  const camKey = { pose: "pose", mirror: "pose", detect: "detect", ask: "vlm" }[mode];
+  $("camLoading").textContent = camKey && mode !== "ask" ? statusMsg(camKey, camKey === "detect" ? "NanoOWL" : "Pose model") : "";
+
+  if (mode === "pose") {
+    $("poseCount").textContent = state.people ?? 0;
+    $("poseMeta").textContent = info ? `${info.profile.pose_model} · TensorRT FP16 · ${state.infer_ms} ms per frame` : "";
+    $("poseStatus").textContent = statusMsg("pose", "Pose model");
+  }
+  if (mode === "detect") renderDetect();
+  if (mode === "ask") {
+    $("askStatus").textContent = statusMsg("vlm", "Vision-language model") || statusMsg("speech", "Speech");
+  }
+  if (mode === "genai") $("genStatus").textContent = statusMsg("genai", "Image model");
+  if (mode === "mirror") renderMirror();
+  if (mode === "platform") renderPlatform();
+  gpuHist.push(t.gpu ?? 0); powHist.push(t.power_w ?? 0);
+  if (gpuHist.length > 300) { gpuHist.shift(); powHist.shift(); }
+}
+
+// ------------------------------------------------------------------ AI Detect
+const DET_CHIPS = ["a person, a phone, a bottle", "a robot", "a lanyard, a badge", "sunglasses, a watch",
+  "a laptop, a keyboard", "a backpack, a cap", "a coffee cup", "a hand"];
+DET_CHIPS.forEach((c) => addChip("detChips", c, () => setPrompt(c)));
+function setPrompt(text) {
+  $("detInput").value = text;
+  fetch("api/detect/prompt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }) });
+}
+$("detForm").onsubmit = (e) => { e.preventDefault(); setPrompt($("detInput").value); };
+function renderDetect() {
+  const d = state.dets || [];
+  $("detList").innerHTML = d.length
+    ? d.map((x) => `<li><span>${x.label.replace(/^an? /, "")} <small>${Math.round(x.score * 100)}%</small></span><b>${x.dist ? x.dist.toFixed(2) + " m" : ""}</b></li>`).join("")
+    : `<li><span style="color:var(--dim)">Looking for: ${state.prompt || "…"}</span></li>`;
+  $("detStatus").textContent = statusMsg("detect", "NanoOWL");
+}
+
+// ------------------------------------------------------------------ voice capture
+let recording = false;
+async function recordWhileHeld(button, label, onText) {
+  let stream, rec, chunks = [];
+  const start = async (e) => {
+    e.preventDefault();
+    if (recording) return;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+    catch { label("🎙 Microphone blocked (use localhost or HTTPS)"); return; }
+    recording = true; chunks = [];
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = (ev) => chunks.push(ev.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      button.classList.remove("rec");
+      label("Transcribing…");
+      const fd = new FormData();
+      fd.append("audio", new Blob(chunks, { type: rec.mimeType }), "q.webm");
+      try {
+        const r = await (await fetch("api/stt", { method: "POST", body: fd })).json();
+        label(null);
+        if (r.text) onText(r.text); else label("Didn’t catch that. Hold and speak again.");
+      } catch { label("Speech service unavailable"); }
+      recording = false;
+    };
+    rec.start();
+    button.classList.add("rec");
+    label("Listening… release to send");
+  };
+  const stop = () => { if (rec && rec.state === "recording") rec.stop(); };
+  button.addEventListener("pointerdown", start);
+  ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => button.addEventListener(ev, stop));
+}
+
+// ------------------------------------------------------------------ Ask the Camera
+const ASK_CHIPS = ["What am I holding?", "Describe what you see", "How many people are there?",
+  "What colour is my shirt?", "Read any text you can see", "Is anyone smiling?"];
+ASK_CHIPS.forEach((c) => addChip("askChips", c, () => ask(c)));
+$("askForm").onsubmit = (e) => { e.preventDefault(); if ($("askInput").value.trim()) ask($("askInput").value.trim()); $("askInput").value = ""; };
+recordWhileHeld($("micBtn"), (t) => { $("micTxt").textContent = t ?? "Hold to ask"; }, (text) => ask(text));
+
+const audio = new Audio();
+let asking = false;
+async function ask(question, isNarration = false) {
+  if (asking) return;
+  asking = true;
+  $("askQ").textContent = isNarration ? "🎙 narrating…" : `“${question}”`;
+  $("askA").textContent = "…";
+  const t0 = performance.now();
+  let first = 0, text = "";
+  try {
+    const r = await fetch("api/ask", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question, narrate: isNarration }) });
+    if (!r.ok) throw new Error((await r.json()).error);
+    const rd = r.body.getReader(), dec = new TextDecoder();
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      if (!first) first = performance.now();
+      text += dec.decode(value, { stream: true });
+      $("askA").textContent = text;
+    }
+    const v = state.vlm_last || {};
+    $("askMeta").textContent = `${info?.profile.vlm} · first word in ${Math.round(first - t0)} ms · ${v.tok_s ?? "–"} tokens/s`;
+    await say(text);
+  } catch (e) {
+    $("askA").textContent = `Not ready yet: ${e.message}`;
+  }
+  asking = false;
+}
+async function say(text) {
+  try {
+    const r = await fetch("api/tts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }) });
+    if (r.status !== 200) return;
+    audio.src = URL.createObjectURL(await r.blob());
+    await audio.play();
+    await new Promise((res) => { audio.onended = res; audio.onerror = res; });
+  } catch { /* autoplay blocked or no voice: text answer is enough */ }
+}
+let narrating = false;
+function narrate(on) {
+  narrating = on; $("narrate").checked = on;
+  if (on) (async function loop() {
+    while (narrating && mode === "ask") { await ask("", true); await new Promise((r) => setTimeout(r, 1500)); }
+  })();
+}
+$("narrate").onchange = (e) => narrate(e.target.checked);
+
+// ------------------------------------------------------------------ Generative AI
+const GEN_CHIPS = ["a friendly robot barista making masala chai, watercolor",
+  "a rover exploring a neon jungle on Mars, cinematic", "a robot arm painting the Taj Mahal, oil painting",
+  "a cute robot dog wearing sunglasses, 3d render", "futuristic Bengaluru skyline at dusk, synthwave",
+  "a tiny robot reading a book in a library, studio ghibli style"];
+const SURPRISE = ["an astronaut cat riding a robot through Mumbai traffic, comic book",
+  "a humanoid robot doing yoga on a beach at sunrise, photo", "a steampunk owl made of circuit boards, macro photo",
+  "an origami robot army on a desk, tilt shift", "a robot DJ at a festival, colorful lights, 35mm photo",
+  "a GPU chip shaped like a castle, fantasy art", "a robot chef flipping dosas, pixar style"];
+GEN_CHIPS.forEach((c) => addChip("genChips", c.split(",")[0], () => generate(c)));
+$("genForm").onsubmit = (e) => { e.preventDefault(); generate($("genInput").value || GEN_CHIPS[0]); };
+$("genSurprise").onclick = () => generate(SURPRISE[Math.floor(Math.random() * SURPRISE.length)]);
+recordWhileHeld($("genMic"), (t) => { $("genMic").textContent = t ?? "🎙 Say it"; }, (text) => generate(text));
+let generating = false;
+async function generate(prompt) {
+  if (generating) return;
+  generating = true;
+  $("genInput").value = prompt;
+  $("genSpin").classList.add("on");
+  try {
+    const r = await fetch("api/genai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ prompt }) });
+    if (!r.ok) throw new Error((await r.json()).error);
+    const url = URL.createObjectURL(await r.blob());
+    $("genImg").src = url;
+    $("genPh").style.display = "none";
+    $("genMeta").textContent = `${info?.profile.sd_model.split("/")[1]} · 1 step · ${r.headers.get("X-Gen-Ms")} ms on the GPU · ${state.gen_count ?? ""} images today`;
+    const th = document.createElement("img"); th.src = url; th.title = prompt; th.onclick = () => { $("genImg").src = url; };
+    $("genStrip").prepend(th);
+    while ($("genStrip").children.length > 8) $("genStrip").lastChild.remove();
+  } catch (e) {
+    $("genMeta").textContent = `Not ready: ${e.message}`;
+  }
+  $("genSpin").classList.remove("on");
+  generating = false;
+}
+
+// ------------------------------------------------------------------ Robot Mirror (three.js)
+const canvas = $("robot");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 20);
+camera.position.set(0, 1.15, 3.9);
+camera.lookAt(0, 0.88, 0);
+scene.add(new THREE.HemisphereLight(0xc8c0ff, 0x221133, 1.1));
+const key = new THREE.DirectionalLight(0xffffff, 2.6); key.position.set(1.5, 3, 3.5); scene.add(key);
+const rim = new THREE.DirectionalLight(0xf08a24, 1.4); rim.position.set(-2, 2, -2); scene.add(rim);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(1.4, 64), new THREE.MeshStandardMaterial({ color: 0x1b1626, roughness: .9 }));
+floor.rotation.x = -Math.PI / 2; scene.add(floor);
+const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.46, 64), new THREE.MeshBasicMaterial({ color: 0x76b900 }));
+ring.rotation.x = -Math.PI / 2; ring.position.y = 0.002; scene.add(ring);
+
+function buildRobot(D, ghost = false) {
+  const mat = (c, e = 0) => ghost
+    ? new THREE.MeshBasicMaterial({ color: 0x76b900, transparent: true, opacity: 0.22, depthWrite: false })
+    : new THREE.MeshStandardMaterial({ color: c, metalness: .25, roughness: .45, emissive: e ? c : 0x000000, emissiveIntensity: e });
+  const body = mat(0xb9bcc6), accent = mat(0x76b900, 0.25), jointM = mat(0xa3268f, 0.2), dark = mat(0x3a3d46);
+  const R = { root: new THREE.Group(), arms: {} };
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, D.base_height, 32), body);
+  base.position.y = D.base_height / 2; R.root.add(base);
+  R.torso = new THREE.Group(); R.torso.position.y = D.base_height; R.root.add(R.torso);
+  const chest = new THREE.Mesh(new THREE.BoxGeometry(D.shoulder_width - 0.08, D.torso_height, 0.22), body);
+  chest.position.y = D.torso_height / 2; R.torso.add(chest);
+  const logo = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.06, 0.01), accent);
+  logo.position.set(0, D.torso_height * 0.62, 0.115); R.torso.add(logo);
+  R.neck = new THREE.Group(); R.neck.position.y = D.torso_height + D.neck; R.torso.add(R.neck);
+  const neckM = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.05, D.neck, 16), dark);
+  neckM.position.y = -D.neck / 2; R.neck.add(neckM);
+  R.head = new THREE.Group(); R.neck.add(R.head);
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.24, D.head, 0.2), body);
+  head.position.y = D.head / 2; R.head.add(head);
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.06, 0.02), ghost ? accent : mat(0x22d3ee, 1.2));
+  visor.position.set(0, D.head * 0.58, 0.1); R.head.add(visor);
+  for (const [side, s] of [["left", 1], ["right", -1]]) {
+    const A = {};
+    A.pitch = new THREE.Group(); A.pitch.position.set(s * D.shoulder_width / 2, D.torso_height - 0.04, 0); R.torso.add(A.pitch);
+    A.pitch.add(new THREE.Mesh(new THREE.SphereGeometry(0.07, 24, 16), jointM));
+    A.roll = new THREE.Group(); A.pitch.add(A.roll);
+    A.yaw = new THREE.Group(); A.roll.add(A.yaw);
+    const ua = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, D.upper_arm, 20), body);
+    ua.position.y = -D.upper_arm / 2; A.yaw.add(ua);
+    A.elbow = new THREE.Group(); A.elbow.position.y = -D.upper_arm; A.yaw.add(A.elbow);
+    A.elbow.add(new THREE.Mesh(new THREE.SphereGeometry(0.055, 20, 14), jointM));
+    const fa = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.042, D.forearm, 20), accent);
+    fa.position.y = -D.forearm / 2; A.elbow.add(fa);
+    for (const f of [-1, 1]) {                       // two-finger gripper
+      const finger = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.08, 0.035), dark);
+      finger.position.set(f * 0.03, -D.forearm - 0.04, 0); A.elbow.add(finger);
+    }
+    R.arms[side] = { A, s };
+  }
+  return R;
+}
+// Must match station/pose.py arm_fk(): pitch about -x, roll about z (mirrored for the right arm), yaw about y, elbow about -x
+function pose(R, q) {
+  if (!q) return;
+  R.torso.rotation.y = q.torso_yaw ?? 0;
+  R.neck.rotation.y = q.head_yaw ?? 0;
+  R.head.rotation.x = q.head_pitch ?? 0;
+  for (const side of ["left", "right"]) {
+    const { A, s } = R.arms[side];
+    A.pitch.rotation.x = -(q[`${side}_shoulder_pitch`] ?? 0);
+    A.roll.rotation.z = s * (q[`${side}_shoulder_roll`] ?? 0);
+    A.yaw.rotation.y = s * (q[`${side}_shoulder_yaw`] ?? 0);
+    A.elbow.rotation.x = -(q[`${side}_elbow`] ?? 0);
+  }
+}
+let robot = null, ghost = null, shown = null;
+function resizeRobot() {
+  const r = canvas.parentElement.getBoundingClientRect();
+  if (!r.width) return;
+  renderer.setSize(r.width, r.height, false);
+  camera.aspect = r.width / r.height; camera.updateProjectionMatrix();
+}
+addEventListener("resize", resizeRobot);
+function lerpQ(target, a = 0.5) {
+  shown = shown || { ...target };
+  for (const k in target) shown[k] += (target[k] - shown[k]) * a;
+  return shown;
+}
+(function loop() {
+  requestAnimationFrame(loop);
+  if (mode !== "mirror" || !robot) return;
+  if (state.q) pose(robot, lerpQ(state.q));
+  if (!state.tracking) robot.root.rotation.y = Math.sin(performance.now() / 2500) * 0.25; else robot.root.rotation.y *= 0.9;
+  ghost.root.visible = !!state.game?.active;
+  if (state.game?.target) pose(ghost, state.game.target);
+  ghost.root.rotation.y = robot.root.rotation.y;
+  renderer.render(scene, camera);
+})();
+
+function renderMirror() {
+  const b = $("trackBadge");
+  b.classList.toggle("ok", !!state.tracking);
+  b.textContent = state.tracking
+    ? `Copying you · ${state.depth3d ? "3-D with RealSense depth" : "2-D (no depth)"}`
+    : (statusMsg("pose", "Pose model") || "Step in front of the camera and raise your arms");
+  const g = state.game || {};
+  $("gameHud").classList.toggle("on", !!g.active);
+  $("gFlash").classList.toggle("on", !!g.flash);
+  if (g.active) {
+    $("gPose").textContent = `Match: ${g.pose}`;
+    $("gMatch").style.width = `${Math.round((g.match || 0) * 100)}%`;
+    $("gTime").textContent = Math.ceil(g.left);
+    $("gScore").textContent = g.score;
+  }
+  $("gameBtn").disabled = !!g.active;
+  $("gameBtn").textContent = g.active ? `★ ${g.score} in play…` : (g.best?.length ? `▶ Play again (last: ${lastScore(g)})` : "▶ Strike the Pose: 45 s challenge");
+  $("board").innerHTML = (g.best || []).map(([s, t]) => `<li><b>${s}</b> poses <small style="color:var(--dim)">at ${t}</small></li>`).join("") || "<li style='color:var(--dim)'>Be the first!</li>";
+  $("gTotal").textContent = g.total ? `${g.total} poses matched today` : "";
+  if (performance.now() - echoT > 200 && state.q) {
+    echoT = performance.now();
+    const now = Date.now() / 1000;
+    const names = Object.keys(state.q);
+    $("echo").textContent = `$ ros2 topic echo /joint_states\n---\nheader:\n  stamp:\n    sec: ${Math.floor(now)}\n    nanosec: ${Math.floor((now % 1) * 1e9)}\n  frame_id: ''\nname:\n${names.map((n) => `- ${n}`).join("\n")}\nposition:\n${names.map((n) => `- ${state.q[n].toFixed(4)}`).join("\n")}`;
+  }
+}
+let prevActive = false, lastRound = null;
+function lastScore(g) { return lastRound ?? g.best?.[0]?.[0] ?? 0; }
+setInterval(() => {
+  const a = !!state.game?.active;
+  if (prevActive && !a) lastRound = state.game.score;
+  prevActive = a;
+}, 200);
+$("gameBtn").onclick = () => fetch("api/challenge/start", { method: "POST" });
+
+// ------------------------------------------------------------------ Platform
+const SPECS = [
+  { test: (m, g) => /agx/i.test(m) && g > 40, name: "Jetson AGX Orin 64GB", s: [["AI performance", "up to 275 TOPS (INT8)"], ["GPU", "2048-core Ampere · 64 Tensor cores"], ["CPU", "12-core Arm Cortex-A78AE"], ["Memory", "64 GB LPDDR5 · 204.8 GB/s"], ["Accelerators", "2× NVDLA v2"], ["Power", "15–60 W configurable"]] },
+  { test: (m) => /agx/i.test(m), name: "Jetson AGX Orin 32GB", s: [["AI performance", "up to 200 TOPS (INT8)"], ["GPU", "1792-core Ampere · 56 Tensor cores"], ["CPU", "8-core Arm Cortex-A78AE"], ["Memory", "32 GB LPDDR5 · 204.8 GB/s"], ["Accelerators", "2× NVDLA v2"], ["Power", "15–40 W configurable"]] },
+  { test: (m, g) => /nx/i.test(m) && g > 12, name: "Jetson Orin NX 16GB", s: [["AI performance", "up to 157 TOPS (Super)"], ["GPU", "1024-core Ampere · 32 Tensor cores"], ["CPU", "8-core Arm Cortex-A78AE"], ["Memory", "16 GB LPDDR5 · 102.4 GB/s"], ["Accelerators", "2× NVDLA v2"], ["Power", "10–40 W configurable"]] },
+  { test: (m) => /nx/i.test(m), name: "Jetson Orin NX 8GB", s: [["AI performance", "up to 117 TOPS (Super)"], ["GPU", "1024-core Ampere · 32 Tensor cores"], ["CPU", "6-core Arm Cortex-A78AE"], ["Memory", "8 GB LPDDR5 · 102.4 GB/s"], ["Accelerators", "1× NVDLA v2"], ["Power", "10–40 W configurable"]] },
+  { test: (m, g) => g < 5, name: "Jetson Orin Nano 4GB", s: [["AI performance", "up to 34 TOPS (Super)"], ["GPU", "512-core Ampere · 16 Tensor cores"], ["CPU", "6-core Arm Cortex-A78AE"], ["Memory", "4 GB LPDDR5 · 51 GB/s"], ["Size", "palm-sized module"], ["Power", "7–25 W configurable"]] },
+  { test: () => true, name: "Jetson Orin Nano Super", s: [["AI performance", "up to 67 TOPS (INT8)"], ["GPU", "1024-core Ampere · 32 Tensor cores"], ["CPU", "6-core Arm Cortex-A78AE"], ["Memory", "8 GB LPDDR5 · 102 GB/s"], ["Size", "palm-sized module"], ["Power", "7–25 W configurable"]] },
+];
+function spec() {
+  const m = info?.profile.module || "", g = info?.profile.mem_gb || 8;
+  return SPECS.find((x) => x.test(m, g));
+}
+function renderPlatform() {
+  if (!info) return;
+  const sp = spec(), p = info.profile, st = state.status || {};
+  $("platTitle").textContent = `The platform: NVIDIA ${sp.name}`;
+  $("specs").innerHTML = sp.s.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("");
+  const rows = [["Ask the Camera", "c-ask", `${p.vlm} + whisper ${p.whisper}`, st.vlm], ["Generative AI", "c-gen", p.sd_model.split("/")[1], st.genai],
+    ["Pose", "c-pose", `${p.pose_model} TensorRT`, st.pose], ["AI Detect", "c-det", "NanoOWL OWL-ViT B/32 TensorRT", st.detect],
+    ["Robot Mirror", "c-mir", `${p.pose_model} + depth IK → ROS 2`, st.pose]];
+  $("models").innerHTML = rows.map(([n, c, m, s]) => `<div class="${c}"><span>${n}</span><code>${m}</code><small class="${s === "ready" ? "ready" : ""}">${s === "ready" ? "● loaded" : s || "waiting"}</small></div>`).join("");
+  spark($("spGpu"), gpuHist, 100, "#76b900");
+  spark($("spPow"), powHist, Math.max(10, ...powHist), "#f08a24");
+}
+function spark(c, data, max, color) {
+  const w = (c.width = c.clientWidth * devicePixelRatio), h = (c.height = c.clientHeight * devicePixelRatio);
+  const x = c.getContext("2d");
+  x.clearRect(0, 0, w, h);
+  x.beginPath();
+  data.forEach((v, i) => x[i ? "lineTo" : "moveTo"]((i / 299) * w, h - (v / max) * (h - 4) - 2));
+  x.strokeStyle = color; x.lineWidth = 2 * devicePixelRatio; x.stroke();
+  x.fillStyle = color; x.font = `${14 * devicePixelRatio}px sans-serif`;
+  x.fillText(String(data.at(-1) ?? ""), w - 50 * devicePixelRatio, 18 * devicePixelRatio);
+}
+
+// ------------------------------------------------------------------ helpers + boot
+function addChip(id, text, fn) {
+  const b = document.createElement("button"); b.type = "button"; b.textContent = text; b.onclick = fn; $(id).appendChild(b);
+}
+(async function boot() {
+  info = await (await fetch("api/info")).json();
+  $("modLabel").textContent = spec().name.replace(/ \d+GB$/, "");
+  $("foot").textContent = `▶ Every demo here runs on this one ${spec().name}, fully offline.`;
+  robot = buildRobot(info.dims); scene.add(robot.root);
+  ghost = buildRobot(info.dims, true); scene.add(ghost.root);
+  // ?tab=genai opens a tab directly (no attract banner); default is the attract loop
+  const tab = new URLSearchParams(location.search).get("tab");
+  setMode(tab || "mirror");
+  resizeRobot();
+  connect();
+  if (!tab) goIdle();
+})();

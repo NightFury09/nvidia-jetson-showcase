@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Edge AI Station</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header class="top">
+    <img class="logo" src="rptech.jpg" alt="RP tech">
+    <div class="title">
+      <div class="t1"><b id="modLabel">NVIDIA Jetson</b> · Edge AI Station</div>
+      <div class="t2">Five AI workloads · one module · 100% on-device, no internet</div>
+    </div>
+    <div class="live" id="live">
+      <div class="m"><span>GPU</span><b id="tGpu">–</b></div>
+      <div class="m"><span>POWER</span><b id="tPow">–</b></div>
+      <div class="m"><span>MEMORY</span><b id="tRam">–</b></div>
+      <div class="m"><span>TEMP</span><b id="tTmp">–</b></div>
+      <div class="m ros" id="rosBadge" title="ROS 2 topics published by the station"><span>ROS 2</span><b id="tRos">off</b></div>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-mode="ask" class="c-ask"><i>💬</i><span>Ask the Camera</span></button>
+    <button data-mode="genai" class="c-gen"><i>🎨</i><span>Generative AI</span></button>
+    <button data-mode="pose" class="c-pose"><i>🕺</i><span>Pose</span></button>
+    <button data-mode="detect" class="c-det"><i>🔎</i><span>AI Detect</span></button>
+    <button data-mode="mirror" class="c-mir"><i>🤖</i><span>Robot Mirror</span><em>NEW</em></button>
+    <button data-mode="platform" class="c-plat"><i>⚡</i><span>Platform</span></button>
+  </nav>
+
+  <main class="stage">
+    <!-- shared live camera (pose / detect / ask / mirror) -->
+    <section class="cam" id="camBox">
+      <img id="video" src="stream" alt="live camera">
+      <div class="hud" id="hud"></div>
+      <div class="loading" id="camLoading"></div>
+    </section>
+
+    <!-- ASK THE CAMERA -->
+    <section class="panel" id="p-ask">
+      <h2>Ask the Camera</h2>
+      <p class="sub">Hold the button, ask out loud. A vision-language model looks at the live camera and answers.</p>
+      <button class="mic" id="micBtn"><span class="dot"></span><span id="micTxt">Hold to ask</span></button>
+      <div class="chips" id="askChips"></div>
+      <form class="row" id="askForm"><input id="askInput" placeholder="…or type a question" autocomplete="off"><button>Ask</button></form>
+      <div class="qa">
+        <div class="q" id="askQ"></div>
+        <div class="a" id="askA">Try: “What am I holding?”</div>
+      </div>
+      <label class="toggle"><input type="checkbox" id="narrate"> <span>Narrate the scene out loud</span></label>
+      <div class="meta" id="askMeta"></div>
+      <div class="status" id="askStatus"></div>
+    </section>
+
+    <!-- GENERATIVE AI -->
+    <section class="gen" id="p-genai">
+      <div class="genleft">
+        <h2>Generative AI</h2>
+        <p class="sub">Type a prompt and get an image in about a second, generated right here on the Jetson.</p>
+        <form class="row" id="genForm"><input id="genInput" placeholder="a robot barista making chai, watercolor" autocomplete="off"><button>Create</button></form>
+        <div class="row2"><button class="ghost" id="genMic">🎙 Say it</button><button class="ghost" id="genSurprise">🎲 Surprise me</button></div>
+        <div class="chips" id="genChips"></div>
+        <div class="meta" id="genMeta"></div>
+        <div class="status" id="genStatus"></div>
+      </div>
+      <div class="genright">
+        <div class="canvas"><div class="ph" id="genPh">🎨 Your image appears here<br><small>tap a prompt to start</small></div><img id="genImg" alt=""><div class="spin" id="genSpin"></div></div>
+        <div class="strip" id="genStrip"></div>
+      </div>
+    </section>
+
+    <!-- AI DETECT -->
+    <section class="panel" id="p-detect">
+      <h2>AI Detect</h2>
+      <p class="sub">Name anything. NanoOWL finds and boxes it with no training, and the depth camera measures how far away it is.</p>
+      <form class="row" id="detForm"><input id="detInput" placeholder="a red cup, a lanyard, sunglasses" autocomplete="off"><button>Find</button></form>
+      <div class="chips" id="detChips"></div>
+      <ul class="dets" id="detList"></ul>
+      <div class="status" id="detStatus"></div>
+    </section>
+
+    <!-- POSE -->
+    <section class="panel" id="p-pose">
+      <h2>Pose</h2>
+      <p class="sub">Live skeletons for everyone in view, 17 joints per person, tracked on the GPU with TensorRT.</p>
+      <div class="big"><b id="poseCount">0</b><span>people in view</span></div>
+      <div class="meta" id="poseMeta"></div>
+      <div class="status" id="poseStatus"></div>
+    </section>
+
+    <!-- ROBOT MIRROR -->
+    <section class="mirror" id="p-mirror">
+      <div class="robotview"><canvas id="robot"></canvas>
+        <div class="badge3d" id="trackBadge">Step in front of the camera</div>
+        <div class="game" id="gameHud">
+          <div class="gpose" id="gPose"></div>
+          <div class="gbar"><div id="gMatch"></div></div>
+          <div class="gnums"><span>⏱ <b id="gTime">45</b>s</span><span>★ <b id="gScore">0</b></span></div>
+        </div>
+        <div class="flash" id="gFlash">MATCH!</div>
+      </div>
+      <aside class="mside">
+        <h2>Robot Mirror <em>ROS 2</em></h2>
+        <p class="sub">Move your arms and the robot copies you. Body pose plus RealSense depth gives 3-D joints, IK turns them into robot joint angles, and they are published as <code>/joint_states</code>.</p>
+        <button class="cta" id="gameBtn">▶ Strike the Pose: 45 s challenge</button>
+        <div class="board"><h3>Today’s best</h3><ol id="board"></ol><div class="tot" id="gTotal"></div></div>
+        <pre class="echo" id="echo"></pre>
+      </aside>
+    </section>
+
+    <!-- PLATFORM -->
+    <section class="plat" id="p-platform">
+      <h2 id="platTitle">The platform</h2>
+      <div class="specs" id="specs"></div>
+      <h3>Running on this module right now</h3>
+      <div class="models" id="models"></div>
+      <div class="sparks">
+        <div><span>GPU load</span><canvas id="spGpu"></canvas></div>
+        <div><span>Board power (W)</span><canvas id="spPow"></canvas></div>
+      </div>
+    </section>
+
+    <!-- attract screen: the Robot Mirror keeps running behind it -->
+    <div class="attract" id="attract">
+      <div class="ai">
+        <div class="eye">● LIVE · ON-DEVICE · NVIDIA JETSON</div>
+        <h1>Wave at the robot 👋</h1>
+        <p>It copies every move you make, live, on one Jetson.</p>
+        <div class="touch">Tap anywhere to explore all five AI demos</div>
+      </div>
+    </div>
+  </main>
+  <footer class="foot" id="foot">▶ Every demo here runs on this one Jetson module, fully offline.</footer>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

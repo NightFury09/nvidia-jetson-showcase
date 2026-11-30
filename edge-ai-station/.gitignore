@@ -1,0 +1,8 @@
+.venv/
+models/
+certs/
+*.log
+__pycache__/
+*.engine
+*.onnx
+*.pt
