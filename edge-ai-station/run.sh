@@ -28,9 +28,17 @@ ollama_up() {
   echo "  ollama did not come up (see ollama.log)"; return 1
 }
 
+station_pids() { pgrep -f "$PY -m uvicorn station.app:app" || true; }
+
 stop() {
-  local pid; pid="$(pid_of)"
-  if [ -n "$pid" ]; then kill "$pid" && echo "stopped station (pid $pid)"; sleep 2; else echo "station not running"; fi
+  # Stop EVERY copy, not just the one on the port: a copy that is still draining
+  # connections has already released the port but can still hold the camera open.
+  local pids; pids="$(station_pids)"
+  if [ -z "$pids" ]; then echo "station not running"; return; fi
+  kill $pids 2>/dev/null
+  for _ in $(seq 10); do [ -z "$(station_pids)" ] && break; sleep 0.5; done
+  if [ -n "$(station_pids)" ]; then kill -9 $(station_pids) 2>/dev/null; sleep 1; fi
+  echo "stopped station (pid $(echo $pids | tr '\n' ' '))"
 }
 
 start() {
@@ -47,7 +55,7 @@ start() {
       -subj "/CN=edge-ai-station" -keyout certs/key.pem -out certs/cert.pem 2>/dev/null; }
     tls=(--ssl-keyfile certs/key.pem --ssl-certfile certs/cert.pem)
   fi
-  nohup "$PY" -m uvicorn station.app:app --host 0.0.0.0 --port "$PORT" --log-level warning \
+  nohup "$PY" -m uvicorn station.app:app --host 0.0.0.0 --port "$PORT" --log-level warning --timeout-graceful-shutdown 2 \
     "${tls[@]}" >"$LOG" 2>&1 &
   echo "station starting (pid $!) -> log: $LOG"
   for _ in $(seq 60); do [ -n "$(pid_of)" ] && break; sleep 1; done

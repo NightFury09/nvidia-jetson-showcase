@@ -37,6 +37,47 @@ function connect() {
   ws.onclose = () => setTimeout(connect, 1000);
 }
 
+// ------------------------------------------------------------------ live video
+// Read the MJPEG stream ourselves instead of <img src="stream">: a plain <img> silently
+// freezes forever if the connection drops (station restart, Wi-Fi blip, camera replug).
+// Here every frame is counted, and the stream is reopened if none arrives for 3 s.
+let lastFrame = 0, streamCtl = null, frameUrl = null, frames = 0, reconnects = 0;
+async function openStream() {
+  streamCtl?.abort();
+  const ctl = (streamCtl = new AbortController());
+  lastFrame = Date.now();
+  try {
+    const r = await fetch(`stream?t=${Date.now()}`, { signal: ctl.signal, cache: "no-store" });
+    const rd = r.body.getReader();
+    let buf = new Uint8Array(0);
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      const nb = new Uint8Array(buf.length + value.length); nb.set(buf); nb.set(value, buf.length); buf = nb;
+      // complete JPEGs are FFD8 ... FFD9; show the newest one and drop older ones
+      let end = -1;
+      for (let i = buf.length - 2; i >= 1; i--) if (buf[i] === 0xff && buf[i + 1] === 0xd9) { end = i + 2; break; }
+      if (end < 0) continue;
+      let start = -1;
+      for (let i = end - 3; i >= 0; i--) if (buf[i] === 0xff && buf[i + 1] === 0xd8 && buf[i + 2] === 0xff) { start = i; break; }
+      if (start >= 0) {
+        if (frameUrl) URL.revokeObjectURL(frameUrl);
+        frameUrl = URL.createObjectURL(new Blob([buf.subarray(start, end)], { type: "image/jpeg" }));
+        $("video").src = frameUrl;
+        lastFrame = Date.now();
+        frames++;
+      }
+      buf = buf.slice(end);
+    }
+  } catch { /* aborted or network error: the watchdog reopens */ }
+}
+// for diagnostics: how old is the newest video frame?
+window.videoHealth = () => ({ frames, reconnects });
+setInterval(() => {
+  const camTab = ["ask", "pose", "detect", "mirror"].includes(mode);
+  if (camTab && Date.now() - lastFrame > 3000) { $("camLoading").textContent = "Reconnecting camera…"; reconnects++; openStream(); }
+}, 1000);
+
 const STATUS_TEXT = {
   waiting: "waiting", loading: "loading model…", ready: "ready",
 };
@@ -404,5 +445,6 @@ function addChip(id, text, fn) {
   setMode(tab || "mirror");
   resizeRobot();
   connect();
+  openStream();
   if (!tab) goIdle();
 })();

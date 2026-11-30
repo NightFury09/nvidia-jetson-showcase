@@ -91,6 +91,9 @@ class Station:
             self._load("vlm", self._warm_vlm)
             self._load("genai", self.gen.load)
         else:
+            # a previous run may have left the VLM resident in Ollama; free it until Ask is opened
+            if self.ask.ollama_up():
+                self.ask.unload()
             self.jobs.put(self.mode)
         while True:
             mode = self.jobs.get()
