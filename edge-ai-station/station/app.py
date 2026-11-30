@@ -53,6 +53,8 @@ class Station:
         self.hands = HandTracker(MODELS)
         self.status = {k: "waiting" for k in ("pose", "hands", "detect", "speech", "vlm", "genai")}
         self.res = {}                       # newest inference results, drawn by _render
+        self.res_seq = 0
+        self.res_cond = threading.Condition()
         self.jpeg = None
         self.jpeg_seq = 0
         self.jpeg_cond = threading.Condition()
@@ -146,10 +148,8 @@ class Station:
                     people = self.pose.infer(f.bgr)
                     hl, hand_pts = None, None
                     if mode == "mirror":
-                        curls = None
-                        if self.status["hands"] == "ready":
-                            curls = self.hands.update()
-                        q = self.solver.update(people, f, curls)
+                        poses = self.hands.update() if self.status["hands"] == "ready" else None
+                        q = self.solver.update(people, f, poses)
                         hl = self.solver.target
                         if hl is not None and self.status["hands"] == "ready":
                             self.hands.submit(f.bgr, self.solver.kp)
@@ -173,6 +173,9 @@ class Station:
                     self.res = {}
                     continue
                 self.infer_fps.tick()
+                with self.res_cond:
+                    self.res_seq += 1
+                    self.res_cond.notify_all()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
                 time.sleep(0.5)
@@ -202,6 +205,11 @@ class Station:
                     self.jpeg_cond.notify_all()
                 self.view_fps.tick()
 
+    def wait_result(self, after, timeout):
+        with self.res_cond:
+            self.res_cond.wait_for(lambda: self.res_seq != after, timeout=timeout)
+            return self.res_seq
+
     def next_jpeg(self, after):
         with self.jpeg_cond:
             self.jpeg_cond.wait_for(lambda: self.jpeg_seq != after, timeout=2.0)
@@ -221,6 +229,9 @@ class Station:
             s["depth3d"] = self.solver.used_depth
             s["legs"] = self.solver.legs_visible
             s["hands_seen"] = self.hands.seen
+            s["sideways"] = self.solver.sideways
+            if self.hands.ready:
+                s["hands_hz"] = self.hands.rates()
             s["game"] = self.game.state()
         if self.mode == "ask":
             s["vlm_last"] = self.ask.last
@@ -377,9 +388,12 @@ def snapshot():
 async def ws(sock: WebSocket):
     await sock.accept()
     try:
+        seq = 0
         while True:
+            # push as soon as a new pose/detection exists (no fixed-rate polling lag);
+            # at least 10x/s for telemetry when nothing is being inferred
+            seq = await asyncio.to_thread(ST.wait_result, seq, 0.1)
             await sock.send_text(json.dumps(ST.state()))
-            await asyncio.sleep(1 / 30)
     except (WebSocketDisconnect, RuntimeError):
         pass
 

@@ -8,7 +8,7 @@ Five on-device AI demos behind one touch screen, on **any NVIDIA Jetson**: Orin 
 | **Generative AI** | Type or say a prompt and get an image in about a second | SD-Turbo / SDXL-Turbo, 1 step + tiny VAE |
 | **Pose** | Live skeletons for everyone in view | YOLO11-pose on TensorRT |
 | **AI Detect** | Name any object; it is boxed with its distance | NanoOWL (OWL-ViT) + RealSense depth |
-| **Robot Mirror** | A robot copies your arms, fingers, legs, torso and head; *Strike the Pose* game | pose + hand tracking + depth → IK → ROS 2 `/joint_states` |
+| **Robot Mirror** | A robot copies your arms, wrists, fingers, thumb, legs, torso and head; *Strike the Pose* game | pose + hand tracking + depth → IK → ROS 2 `/joint_states` |
 
 When nobody touches the screen, it falls back to **Robot Mirror** with a "Wave at the robot" banner, so anyone walking past sees the robot copy them.
 
@@ -99,7 +99,7 @@ gsettings set org.gnome.desktop.screensaver lock-enabled false
 
 | Tier | Boards | Ask the Camera | Generative AI | Pose | Memory mode |
 |---|---|---|---|---|---|
-| `nano` | Orin Nano 4/8 GB, Orin NX 8 GB | moondream ¹ | SD-Turbo | yolo11n-pose @480 | **swap** |
+| `nano` | Orin Nano 4/8 GB, Orin NX 8 GB | moondream ¹ | SD-Turbo | yolo11s-pose @480 | **swap** |
 | `nx` | Orin NX 16 GB | qwen2.5vl:3b | SD-Turbo | yolo11s-pose | resident |
 | `agx` | AGX Orin 32/64 GB | qwen2.5vl:7b | SDXL-Turbo | yolo11m-pose | resident |
 | `thor` | AGX Thor (T5000 / T4000) | qwen2.5vl:7b | SDXL-Turbo | yolo11x-pose | resident |
@@ -143,7 +143,7 @@ STATION_CAMERA=webcam STATION_WEBCAM=0 ./run.sh
 | | |
 |---|---|
 | Video | 30 fps, decoupled from inference |
-| Robot Mirror / Pose | AI 29–30 fps, ~26 ms pose; finger tracking ~15 Hz per hand on the CPU; `/joint_states` ~30 Hz |
+| Robot Mirror / Pose | AI 29–30 fps with yolo11s-pose (22 ms, lean TensorRT runner); hand tracking ~20 Hz per hand on the CPU; `/joint_states` ~30 Hz |
 | AI Detect (NanoOWL TensorRT) | ~13 fps, ~37 ms per frame |
 | Generative AI (SD-Turbo 512²) | 0.5–0.76 s per image, ~9 s to load on tab open |
 | Ask the Camera (moondream) | first word ~0.15–0.2 s when warm, 43–52 tok/s; Piper TTS ~0.3 s |
@@ -158,9 +158,26 @@ The robot is your mirror image: your right arm drives its left arm, so it moves 
    - Angles that are mathematically unstable fade towards their last good value instead of flipping. Examples: upper-arm twist with a straight elbow, and arm pitch with the arm straight out sideways.
    - Every joint is unwrapped, filtered, deadbanded (~1°) and speed-limited.
 4. The robot locks onto one person and doesn't jump to someone else walking behind them.
-5. Fingers come from MediaPipe on a close crop around each wrist, so hands are found even at 2–3 m.
+5. Hands come from MediaPipe on a close crop around each wrist, so they're found even at 2–3 m:
+   - each finger's curl;
+   - thumb spread, measured as a signed angle in the palm plane (out vs. tucked);
+   - the palm's 3-D orientation, which drives a 2-DOF wrist (roll + flex) relative to the robot's own forearm.
+   A detected hand must sit on that arm's wrist, otherwise it's ignored (the other hand, a face).
+6. The robot never moves on its own:
+   - no idle animation;
+   - a joint whose keypoints drop out holds its pose for 1.2 s, then eases back over ~1.5 s;
+   - the elbow holds while your wrist is out of view;
+   - arms hold while you're turned sideways (left and right get confused in profile);
+   - legs only move from clearly seen, anatomically plausible hips and knees, so a seated visitor gets no phantom legs;
+   - keypoints off the image edge are ignored rather than guessed.
 
 On a synthetic test with realistic keypoint noise and depth dropouts, the arm holds steady to **under 1°**. The first version jumped by up to 113° in a single frame. The robot also settles within 0.2 s after a fast move.
+
+These scenarios each move the robot **0°**:
+- the wrist leaving the frame (it used to move 75°);
+- the person vanishing for 0.6 s (15°);
+- phantom knees on a seated visitor;
+- knees below the image edge.
 
 ## ROS 2
 
@@ -168,7 +185,7 @@ When ROS 2 is installed, `run.sh` sources it and the station publishes:
 
 | Topic | Type | |
 |---|---|---|
-| `/joint_states` | `sensor_msgs/JointState` | 27 Robot Mirror joints (torso, head, arms, legs, fingers), ~30 Hz |
+| `/joint_states` | `sensor_msgs/JointState` | 33 Robot Mirror joints (torso, head, arms, wrists, legs, fingers, thumb spread), ~30 Hz |
 | `/edge_ai/people` | `std_msgs/String` (JSON) | pose keypoints |
 | `/edge_ai/detections` | `std_msgs/String` (JSON) | NanoOWL label, score, distance |
 | `/edge_ai/caption` | `std_msgs/String` | the VLM's last answer |

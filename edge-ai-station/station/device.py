@@ -22,7 +22,7 @@ TIERS = {
         "sd_model": "stabilityai/sd-turbo",
         "sd_vae": "madebyollin/taesd",
         "sd_size": 512,
-        "pose_model": "yolo11n-pose",
+        "pose_model": "yolo11s-pose",       # lean TensorRT runner: 22 ms on Orin Nano
         "pose_imgsz": 480,
         "owl_model": "google/owlvit-base-patch32",
         "whisper": "tiny.en",

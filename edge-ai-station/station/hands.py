@@ -8,6 +8,7 @@ the GPU pose loop and never slow the 30 fps video.
 Output per hand: five finger curls (0 = straight, 1 = fully closed) and the 21
 landmarks in full-frame pixels for the overlay.
 """
+import math
 import os
 import threading
 import time
@@ -32,36 +33,74 @@ def _angle(a, b):
     return float(np.arccos(np.clip(np.dot(a, b) / (na * nb), -1, 1)))
 
 
-def finger_curls(world):
-    """world: 21x3 metric landmarks -> {finger: curl 0..1}."""
-    out = {}
-    for f, (a, b, c, d) in CHAINS.items():
-        base = world[b] - world[a] if f == "thumb" else world[a] - world[0]
-        segs = [world[b] - world[a], world[c] - world[b], world[d] - world[c]]
+def _bend(world, chain, base=None):
+    pts = [world[i] for i in chain]
+    segs = [b - a for a, b in zip(pts, pts[1:])]
+    if base is not None:
+        segs = [base] + segs
+    return sum(_angle(a, b) for a, b in zip(segs, segs[1:]))
+
+
+def hand_pose(world, person_side):
+    """world: 21x3 metric landmarks (camera-aligned axes: x right, y down, z away).
+
+    Returns finger curls 0..1, thumb spread 0..1, and the palm normal + hand direction
+    (unit vectors in camera axes) that drive the robot's wrist.
+    """
+    curls = {}
+    for f, chain in CHAINS.items():
         if f == "thumb":
-            bend = _angle(segs[0], segs[1]) + _angle(segs[1], segs[2])
+            bend = _bend(world, chain[1:])                  # MCP + IP flexion only
+            curls[f] = float(np.clip((bend - 0.25) / 1.2, 0.0, 1.0))
         else:
-            bend = _angle(base, segs[0]) + _angle(segs[0], segs[1]) + _angle(segs[1], segs[2])
-        out[f] = float(np.clip(bend / FULL_BEND[f], 0.0, 1.0))
-    return out
+            bend = _bend(world, chain, base=world[chain[0]] - world[0])
+            curls[f] = float(np.clip((bend - 0.3) / (FULL_BEND[f] - 0.3), 0.0, 1.0))
+    # Thumb spread: signed angle of the thumb (CMC -> tip) away from the index metacarpal,
+    # in the palm plane, positive towards the thumb side. Tucked across the palm < 0.
+    fd = world[5] - world[0]
+    fd = fd / (np.linalg.norm(fd) + 1e-9)
+    radial = world[5] - world[17]                              # pinky -> index knuckle
+    radial = radial - np.dot(radial, fd) * fd
+    radial = radial / (np.linalg.norm(radial) + 1e-9)
+    t = world[4] - world[1]
+    spread = math.atan2(float(np.dot(t, radial)), float(np.dot(t, fd)))
+    a, b = world[5] - world[0], world[17] - world[0]          # index / pinky metacarpals
+    n = np.cross(a, b)
+    n = n if person_side == "right" else -n                   # out of the palm, either hand
+    d = world[9] - world[0]                                   # wrist -> middle knuckle
+    nn, dn = np.linalg.norm(n), np.linalg.norm(d)
+    return {"curls": curls,
+            "spread": float(np.clip((spread - 0.1) / 0.8, 0.0, 1.0)),
+            "normal": n / nn if nn > 1e-6 else None,
+            "dir": d / dn if dn > 1e-6 else None}
 
 
 class _HandWorker:
-    def __init__(self, model_path):
+    """One hand, one thread. Uses MediaPipe's VIDEO mode: while the hand stays in view it
+    tracks the landmarks from the previous frame and skips the palm detector (the crop is
+    re-centred on the wrist every frame, so the hand stays put inside the crop)."""
+
+    def __init__(self, model_path, side):
         from mediapipe.tasks.python import BaseOptions, vision
         opts = vision.HandLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=model_path),
-            running_mode=vision.RunningMode.IMAGE, num_hands=1,
-            min_hand_detection_confidence=0.35, min_hand_presence_confidence=0.35)
+            running_mode=vision.RunningMode.VIDEO, num_hands=1,
+            min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5,
+            min_tracking_confidence=0.5)
         self.lm = vision.HandLandmarker.create_from_options(opts)
+        self.side = side
         self.job = None
         self.cond = threading.Condition()
-        self.result = None          # (t, curls, pts_full_frame)
+        self.result = None          # (t, hand_pose dict, pts_full_frame)
+        self.ms = 0.0
+        self.rate = 0.0
+        self._ts = 0
+        self._n, self._t0 = 0, time.time()
         threading.Thread(target=self._run, daemon=True).start()
 
-    def submit(self, crop_rgb, x0, y0, scale):
+    def submit(self, crop_rgb, x0, y0, scale, wrist_xy):
         with self.cond:
-            self.job = (crop_rgb, x0, y0, scale)
+            self.job = (crop_rgb, x0, y0, scale, wrist_xy)
             self.cond.notify()
 
     def _run(self):
@@ -69,39 +108,54 @@ class _HandWorker:
         while True:
             with self.cond:
                 self.cond.wait_for(lambda: self.job is not None)
-                crop, x0, y0, scale = self.job
+                crop, x0, y0, scale, wrist_xy = self.job
                 self.job = None
+            t = time.time()
+            self._ts = max(self._ts + 1, int(t * 1000))          # VIDEO mode needs rising ms
             try:
-                r = self.lm.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+                r = self.lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop), self._ts)
             except Exception:  # noqa: BLE001
                 continue
+            self.ms = (time.time() - t) * 1000
+            self._n += 1
+            if time.time() - self._t0 >= 1.0:
+                self.rate, self._n, self._t0 = self._n / (time.time() - self._t0), 0, time.time()
             if not r.hand_landmarks:
                 continue
-            world = np.array([[p.x, p.y, p.z] for p in r.hand_world_landmarks[0]], np.float32)
             pts = np.array([[x0 + p.x * CROP / scale, y0 + p.y * CROP / scale]
                             for p in r.hand_landmarks[0]], np.float32)
-            self.result = (time.time(), finger_curls(world), pts)
+            # reject anything that isn't the hand on THIS arm (the other hand, a face...):
+            # its wrist landmark must sit close to the body-pose wrist
+            if np.linalg.norm(pts[0] - wrist_xy) > 0.45 * CROP / scale:
+                continue
+            world = np.array([[p.x, p.y, p.z] for p in r.hand_world_landmarks[0]], np.float32)
+            self.result = (time.time(), hand_pose(world, self.side), pts)
 
 
 class HandTracker:
-    """Feed it the mirrored person's keypoints every frame; read .curls / .points."""
+    """Feed it the mirrored person's keypoints every frame; read .poses / .points."""
+    HOLD_S = 1.0          # keep the last finger pose this long when a hand drops out
 
     def __init__(self, models_dir):
         self.path = os.path.join(models_dir, "hands", "hand_landmarker.task")
         self.workers = {}
         self.ready = False
-        self.curls = {s: {f: RELAXED for f in FINGERS} for s in ("left", "right")}  # PERSON's hands
+        relaxed = {"curls": {f: RELAXED for f in FINGERS}, "spread": 0.3, "normal": None, "dir": None}
+        self.poses = {s: dict(relaxed) for s in ("left", "right")}     # PERSON's hands
         self.points = {"left": None, "right": None}
         self.seen = {"left": False, "right": False}
 
     def load(self):
         if not os.path.exists(self.path):
             raise RuntimeError(f"hand model missing ({self.path}); run ./setup.sh models")
-        self.workers = {s: _HandWorker(self.path) for s in ("left", "right")}
+        self.workers = {s: _HandWorker(self.path, s) for s in ("left", "right")}
         self.ready = True
-        print("[hands] MediaPipe hand landmarker ready (CPU, 2 threads)", flush=True)
+        print("[hands] MediaPipe hand landmarker ready (CPU, 1 thread per hand, tracking mode)", flush=True)
 
-    def submit(self, frame_bgr, kp, conf=0.4):
+    def rates(self):
+        return {s: round(w.rate, 1) for s, w in self.workers.items()}
+
+    def submit(self, frame_bgr, kp, conf=0.45):
         """kp: 17x3 COCO keypoints of the person being mirrored."""
         if not self.ready:
             return
@@ -124,22 +178,26 @@ class HandTracker:
             crop[ya - y0:yb - y0, xa - x0:xb - x0] = frame_bgr[ya:yb, xa:xb]
             scale = CROP / size
             rgb = cv2.cvtColor(cv2.resize(crop, (CROP, CROP), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
-            self.workers[side].submit(np.ascontiguousarray(rgb), x0, y0, scale)
+            self.workers[side].submit(np.ascontiguousarray(rgb), x0, y0, scale, r.copy())
 
     def update(self):
-        """Pull the newest finger results; fingers relax if a hand is lost for 0.6 s."""
+        """Newest hand poses; when a hand is lost, hold it, then let the fingers relax."""
         now = time.time()
         for side, wk in self.workers.items():
             res = wk.result
-            if res and now - res[0] < 0.6:
-                self.curls[side] = res[1]
+            if res and now - res[0] < 0.25:
+                self.poses[side] = res[1]
                 self.points[side] = res[2]
                 self.seen[side] = True
             else:
                 self.seen[side] = False
                 self.points[side] = None
-                self.curls[side] = {f: v + (RELAXED - v) * 0.1 for f, v in self.curls[side].items()}
-        return self.curls
+                if not res or now - res[0] > self.HOLD_S:
+                    p = self.poses[side]
+                    self.poses[side] = {"curls": {f: v + (RELAXED - v) * 0.05 for f, v in p["curls"].items()},
+                                        "spread": p["spread"] + (0.3 - p["spread"]) * 0.05,
+                                        "normal": None, "dir": None}
+        return self.poses
 
 
 def draw_hands(img, points, mirror):

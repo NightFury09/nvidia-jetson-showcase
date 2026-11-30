@@ -330,22 +330,33 @@ function buildRobot(D, ghost = false) {
     A.elbow = new THREE.Group(); A.elbow.position.y = -D.upper_arm; A.yaw.add(A.elbow);
     A.elbow.add(ball(0.055, jointM));
     A.elbow.add(cyl(0.035, 0.042, D.forearm, accent));
-    // hand: palm faces the body; four fingers in a row + a thumb on the front edge
+    // hand on a 2-DOF wrist: roll about the forearm, then flex towards the palm.
+    // At zero the palm faces the body (-x for the left hand), thumb forward (+z).
     const H = { fingers: {} };
+    H.roll = new THREE.Group(); H.roll.position.y = -D.forearm; A.elbow.add(H.roll);
+    H.pitch = new THREE.Group(); H.roll.add(H.pitch);
+    H.pitch.add(ball(0.03, jointM));
     const palm = new THREE.Mesh(new THREE.BoxGeometry(0.025, D.palm, 0.075), dark);
-    palm.position.y = -D.forearm - D.palm / 2; A.elbow.add(palm);
+    palm.position.y = -D.palm / 2 - 0.02; H.pitch.add(palm);
     const fingerZ = { index: 0.027, middle: 0.009, ring: -0.009, pinky: -0.027 };
-    for (const f of ["thumb", "index", "middle", "ring", "pinky"]) {
-      const len = f === "thumb" ? D.finger * 0.8 : f === "pinky" ? D.finger * 0.8 : D.finger;
+    for (const f of ["index", "middle", "ring", "pinky"]) {
+      const len = f === "pinky" ? D.finger * 0.8 : D.finger;
       const prox = new THREE.Group(), dist = new THREE.Group();
-      if (f === "thumb") { prox.position.set(-s * 0.008, -D.forearm - D.palm * 0.35, 0.045); prox.rotation.x = 0.5; }
-      else prox.position.set(0, -D.forearm - D.palm, fingerZ[f]);
-      A.elbow.add(prox);
+      prox.position.set(0, -D.palm - 0.02, fingerZ[f]); H.pitch.add(prox);
       prox.add(cyl(0.008, 0.008, len * 0.55, dark));
       dist.position.y = -len * 0.55; prox.add(dist);
       dist.add(cyl(0.008, 0.007, len * 0.45, accent));
-      H.fingers[f] = { prox, dist, thumb: f === "thumb" };
+      H.fingers[f] = { prox, dist };
     }
+    // thumb: base on the front edge near the wrist; spread swings it away from the
+    // fingers (in the palm plane), curl folds it across the palm
+    H.thumbSpread = new THREE.Group(); H.thumbSpread.position.set(-s * 0.005, -0.035, 0.04); H.pitch.add(H.thumbSpread);
+    const tp = new THREE.Group(), td = new THREE.Group();
+    H.thumbSpread.add(tp);
+    tp.add(cyl(0.009, 0.009, D.finger * 0.5, dark));
+    td.position.y = -D.finger * 0.5; tp.add(td);
+    td.add(cyl(0.009, 0.008, D.finger * 0.4, accent));
+    H.fingers.thumb = { prox: tp, dist: td, thumb: true };
     R.arms[side] = { A, s }; R.hands[side] = H;
   }
   return R;
@@ -367,10 +378,14 @@ function pose(R, q) {
     L.pitch.rotation.x = -g(`${side}_hip_pitch`);
     L.roll.rotation.z = s * g(`${side}_hip_roll`);
     L.knee.rotation.x = g(`${side}_knee`);
-    for (const [f, F] of Object.entries(R.hands[side].fingers)) {
+    const H = R.hands[side];
+    H.roll.rotation.y = s * g(`${side}_wrist_roll`);
+    H.pitch.rotation.z = -s * g(`${side}_wrist_pitch`);
+    H.thumbSpread.rotation.x = -(q[`${side}_thumb_spread`] ?? 0.35);   // swing forward, away from the fingers
+    for (const [f, F] of Object.entries(H.fingers)) {
       const c = q[`${side}_${f}`] ?? 0.37;              // relaxed hand by default
-      if (F.thumb) { F.prox.rotation.z = -s * c * 0.6; F.dist.rotation.z = -s * c * 0.5; }
-      else { F.prox.rotation.z = -s * c * 0.6; F.dist.rotation.z = -s * c * 0.7; }   // curl into the palm
+      F.prox.rotation.z = -s * c * 0.6;                 // curl into the palm
+      F.dist.rotation.z = -s * c * (F.thumb ? 0.5 : 0.7);
     }
   }
 }
@@ -387,7 +402,7 @@ let lastDraw = performance.now();
 function lerpQ(target) {
   const now = performance.now(), dt = Math.min(0.1, (now - lastDraw) / 1000);
   lastDraw = now;
-  const a = 1 - Math.exp(-dt * 16);
+  const a = 1 - Math.exp(-dt * 24);           // server already smooths; this only hides the frame steps
   shown = shown || { ...target };
   for (const k in target) shown[k] = (shown[k] ?? target[k]) + (target[k] - (shown[k] ?? target[k])) * a;
   return shown;
@@ -396,7 +411,7 @@ function lerpQ(target) {
   requestAnimationFrame(loop);
   if (mode !== "mirror" || !robot) return;
   if (state.q) pose(robot, lerpQ(state.q));
-  if (!state.tracking) robot.root.rotation.y = Math.sin(performance.now() / 2500) * 0.25; else robot.root.rotation.y *= 0.9;
+  robot.root.rotation.y = 0;                     // never move on its own: only mirror the visitor
   ghost.root.visible = !!state.game?.active;
   if (state.game?.target) pose(ghost, state.game.target);
   ghost.root.rotation.y = robot.root.rotation.y;

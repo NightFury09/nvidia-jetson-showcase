@@ -60,18 +60,22 @@ def urdf():
                 parts.append(_link(child, '<sphere radius="0.06"/>' if j == "shoulder_pitch" else "",
                                    color="joint"))
                 chain.append((child, "0 0 0"))
-        # ---- hand: palm + five one-joint fingers curling inward (towards the body)
-        parts.append(_link(s + "palm", f'<box size="0.07 0.025 {d["palm"]}"/>', f'0 0 {-d["palm"] / 2}', "dark"))
-        parts.append(f'<joint name="{s}wrist_fixed" type="fixed"><parent link="{s}forearm"/>'
-                     f'<child link="{s}palm"/><origin xyz="0 0 {-fa}"/></joint>')
-        for f in FINGER_JOINTS:
-            if f == "thumb":
-                xyz = f'0.04 0 {-0.02}'
-            else:
-                xyz = f'{FINGER_Y[f]} 0 {-d["palm"]}'
-            parts.append(_joint(s + f, s + "palm", f"{s}{f}_link", xyz, f"{-y} 0 0", f))
+        # ---- wrist: roll about the forearm (+/-z), then flex towards the palm (about -/+x)
+        parts += [_link(s + "wrist_roll_link", '<sphere radius="0.03"/>', color="joint"),
+                  _joint(s + "wrist_roll", s + "forearm", s + "wrist_roll_link", f"0 0 {-fa}", f"0 0 {y}", "wrist_roll"),
+                  _link(s + "palm", f'<box size="0.07 0.025 {d["palm"]}"/>', f'0 0 {-d["palm"] / 2 - 0.02}', "dark"),
+                  _joint(s + "wrist_pitch", s + "wrist_roll_link", s + "palm", "0 0 0", f"{-y} 0 0", "wrist_pitch")]
+        # ---- fingers: one curl joint each, folding into the palm
+        for f in FINGER_JOINTS[1:]:
+            parts.append(_joint(s + f, s + "palm", f"{s}{f}_link", f'{FINGER_Y[f]} 0 {-d["palm"] - 0.02}', f"{-y} 0 0", f))
             parts.append(_link(f"{s}{f}_link", f'<box size="0.016 0.016 {d["finger"]}"/>',
                                f'0 0 {-d["finger"] / 2}', "dark"))
+        # ---- thumb: spread (swings forward, away from the fingers) + curl (across the palm)
+        parts += [_joint(s + "thumb_spread", s + "palm", s + "thumb_base", "0.04 0 -0.035", "0 -1 0", "thumb_spread"),
+                  _link(s + "thumb_base"),
+                  _joint(s + "thumb", s + "thumb_base", s + "thumb_link", "0 0 0", f"{-y} 0 0", "thumb"),
+                  _link(s + "thumb_link", f'<box size="0.018 0.018 {d["finger"] * 0.9}"/>',
+                        f'0 0 {-d["finger"] * 0.45}', "dark")]
         # ---- leg: hip pitch about -y, hip roll about +/-x, knee about +y (bends backward)
         laxes = {"hip_pitch": "0 -1 0", "hip_roll": f"{y} 0 0", "knee": "0 1 0"}
         parts += [_joint(s + "hip_pitch", "pelvis", s + "hip_pitch_link", f"0 {y * hw / 2} 0", laxes["hip_pitch"], "hip_pitch"),

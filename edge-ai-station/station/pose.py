@@ -41,12 +41,91 @@ def _cwd(path):
         os.chdir(old)
 
 
+class _LeanTRT:
+    """Runs an Ultralytics YOLO-pose TensorRT engine directly, everything on the GPU.
+
+    Ultralytics' predict() spends ~11 ms of a 21 ms frame on CPU pre/post-processing on
+    Orin Nano (letterbox, tensor copies, NMS). Here the frame is uploaded once, letterboxed,
+    inferred, confidence-filtered and NMS'd on the GPU; only the few detections come back.
+    """
+
+    def __init__(self, path, imgsz):
+        import json
+        import struct
+
+        import tensorrt as trt
+        import torch
+        self.torch = torch
+        with open(path, "rb") as f:
+            raw = f.read()
+        n = struct.unpack("<i", raw[:4])[0]                 # Ultralytics metadata header
+        try:
+            json.loads(raw[4:4 + n])
+            blob = raw[4 + n:]
+        except ValueError:
+            blob = raw
+        self.logger = trt.Logger(trt.Logger.WARNING)
+        self.engine = trt.Runtime(self.logger).deserialize_cuda_engine(blob)
+        self.ctx = self.engine.create_execution_context()
+        self.stream = torch.cuda.Stream()
+        self.size = imgsz
+        dt = {trt.float32: torch.float32, trt.float16: torch.float16}
+        self.bufs = {}
+        for i in range(self.engine.num_io_tensors):
+            name = self.engine.get_tensor_name(i)
+            shape = tuple(self.engine.get_tensor_shape(name))
+            t = torch.empty(shape, dtype=dt[self.engine.get_tensor_dtype(name)], device="cuda")
+            self.bufs[name] = t
+            self.ctx.set_tensor_address(name, t.data_ptr())
+            if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
+                self.inp = name
+            else:
+                self.out = name
+
+    def __call__(self, bgr, conf=0.4, iou=0.6):
+        torch = self.torch
+        import torch.nn.functional as F
+        import torchvision
+        h, w = bgr.shape[:2]
+        s = self.size / max(h, w)
+        nh, nw = int(round(h * s)), int(round(w * s))
+        top, left = (self.size - nh) // 2, (self.size - nw) // 2
+        with torch.cuda.stream(self.stream):
+            x = torch.from_numpy(bgr).to("cuda", non_blocking=True)
+            x = x.permute(2, 0, 1)[[2, 1, 0]].unsqueeze(0).float().div_(255)   # BGR->RGB, CHW
+            x = F.interpolate(x, size=(nh, nw), mode="bilinear", align_corners=False)
+            inp = self.bufs[self.inp]
+            inp.fill_(114 / 255)
+            inp[:, :, top:top + nh, left:left + nw] = x.to(inp.dtype)
+            self.ctx.execute_async_v3(self.stream.cuda_stream)
+            p = self.bufs[self.out][0].float().T                 # (N, 5 + 17*3)
+            p = p[p[:, 4] > conf]
+            if p.shape[0]:
+                b = torch.cat([p[:, :2] - p[:, 2:4] / 2, p[:, :2] + p[:, 2:4] / 2], 1)
+                keep = torchvision.ops.nms(b, p[:, 4], iou)[:20]
+                p, b = p[keep], b[keep]
+                b[:, [0, 2]] = (b[:, [0, 2]] - left) / s
+                b[:, [1, 3]] = (b[:, [1, 3]] - top) / s
+                k = p[:, 5:].reshape(-1, 17, 3).clone()
+                k[..., 0] = (k[..., 0] - left) / s
+                k[..., 1] = (k[..., 1] - top) / s
+                out = (b.cpu().numpy(), p[:, 4].cpu().numpy(), k.cpu().numpy())
+            else:
+                out = None
+        self.stream.synchronize()
+        if out is None:
+            return []
+        boxes, scores, kps = out
+        return [{"kp": k, "box": b, "score": float(sc)} for b, sc, k in zip(boxes, scores, kps)]
+
+
 class PoseEngine:
     def __init__(self, prof, models_dir):
         self.name = prof["pose_model"]
         self.imgsz = int(prof["pose_imgsz"])
         self.dir = models_dir
         self.model = None
+        self.lean = None
         self.half = False
         self.backend = ""
         self.ms = 0.0
@@ -81,9 +160,16 @@ class PoseEngine:
             if not os.path.exists(path):
                 print(f"[pose] building TensorRT engine for {self.name} (first run, a few minutes)", flush=True)
                 self.build()
-            self.model = YOLO(path, task="pose")
-            self.model.predict(np.zeros((480, 640, 3), np.uint8), imgsz=self.imgsz, verbose=False)
-            self.backend = "TensorRT FP16"
+            try:                             # lean GPU-side runner (~2x less CPU per frame)
+                self.lean = _LeanTRT(path, self.imgsz)
+                self.lean(np.zeros((480, 640, 3), np.uint8))
+                self.backend = "TensorRT FP16 (lean)"
+            except Exception as e:  # noqa: BLE001
+                print(f"[pose] lean runner unavailable ({e}); using Ultralytics", flush=True)
+                self.lean = None
+                self.model = YOLO(path, task="pose")
+                self.model.predict(np.zeros((480, 640, 3), np.uint8), imgsz=self.imgsz, verbose=False)
+                self.backend = "TensorRT FP16"
         except Exception as e:  # noqa: BLE001
             # e.g. a TensorRT version Ultralytics can't export with (JetPack 7.x): run the
             # PyTorch model on the GPU instead -- still real-time on Thor / AGX.
@@ -98,6 +184,10 @@ class PoseEngine:
 
     def infer(self, bgr):
         t = time.time()
+        if self.lean is not None:
+            people = self.lean(bgr)
+            self.ms = (time.time() - t) * 1000
+            return people
         kw = {"device": 0, "half": True} if self.half else {}
         r = self.model.predict(bgr, imgsz=self.imgsz, conf=0.4, verbose=False, **kw)[0]
         self.ms = (time.time() - t) * 1000
@@ -135,16 +225,20 @@ def draw_people(img, people, mirror, highlight=None):
 LKNEE, RKNEE, LANK, RANK = 13, 14, 15, 16
 ARM_JOINTS = ["shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow"]
 LEG_JOINTS = ["hip_pitch", "hip_roll", "knee"]
+WRIST_JOINTS = ["wrist_roll", "wrist_pitch"]
 FINGER_JOINTS = ["thumb", "index", "middle", "ring", "pinky"]
+HAND_JOINTS = FINGER_JOINTS + ["thumb_spread"]
 JOINT_NAMES = (["torso_yaw", "head_yaw", "head_pitch"]
-               + [f"left_{j}" for j in ARM_JOINTS] + [f"right_{j}" for j in ARM_JOINTS]
+               + [f"left_{j}" for j in ARM_JOINTS + WRIST_JOINTS] + [f"right_{j}" for j in ARM_JOINTS + WRIST_JOINTS]
                + [f"left_{j}" for j in LEG_JOINTS] + [f"right_{j}" for j in LEG_JOINTS]
-               + [f"left_{j}" for j in FINGER_JOINTS] + [f"right_{j}" for j in FINGER_JOINTS])
+               + [f"left_{j}" for j in HAND_JOINTS] + [f"right_{j}" for j in HAND_JOINTS])
+NEUTRAL = {"thumb_spread": 0.35, **{f: 0.37 for f in FINGER_JOINTS}}   # relaxed hand; others 0
 FINGER_MAX = 1.5                       # rad of curl for a closed fist
 LIMITS = {"shoulder_pitch": (-1.0, 3.1), "shoulder_roll": (-0.3, 2.6),
           "shoulder_yaw": (-1.6, 1.6), "elbow": (0.0, 2.5),
           "hip_pitch": (-0.6, 1.9), "hip_roll": (-0.3, 0.9), "knee": (0.0, 2.2),
           "torso_yaw": (-0.8, 0.8), "head_yaw": (-1.0, 1.0), "head_pitch": (-0.5, 0.5),
+          "wrist_roll": (-2.4, 2.4), "wrist_pitch": (-1.0, 1.2), "thumb_spread": (0.0, 1.2),
           **{f: (0.0, FINGER_MAX) for f in FINGER_JOINTS}}
 
 # Robot dimensions (metres) -- shared with the browser (/robot.json) and the URDF.
@@ -180,6 +274,30 @@ def arm_fk(pitch, roll, yaw, elbow):
     up = R @ np.array([0, -1.0, 0])
     fore = R @ _ry(yaw) @ np.array([0, -math.cos(elbow), math.sin(elbow)])
     return up, fore
+
+
+def forearm_frame(pitch, roll, yaw, elbow):
+    """Rotation of the (left-convention) forearm: at zero it hangs down (-y), palm facing
+    the body (-x), thumb forward (+z)."""
+    return _rx(-pitch) @ _rz(roll) @ _ry(yaw) @ _rx(-elbow)
+
+
+def wrist_fk(roll, pitch):
+    """Palm normal and finger direction in the forearm frame. roll turns the palm about the
+    forearm axis (0 = palm facing the body); pitch>0 bends the hand towards the palm."""
+    R = _ry(roll) @ _rz(-pitch)
+    return R @ np.array([-1.0, 0, 0]), R @ np.array([0, -1.0, 0])
+
+
+def wrist_ik(n, d, prev_roll):
+    """Inverse of wrist_fk; n, d in the forearm frame. Roll is held when the palm normal
+    lines up with the forearm (ill-defined)."""
+    if math.hypot(n[0], n[2]) < 0.3:
+        roll = prev_roll
+    else:
+        roll = prev_roll + _wrap(math.atan2(n[2], -n[0]) - prev_roll)
+    h = _ry(-roll) @ d
+    return [roll, math.atan2(-h[0], -h[1])]
 
 
 def _blend(new, old, w):
@@ -257,9 +375,10 @@ class OneEuro:
 
 
 # per-joint smoothing: (min_cutoff Hz, beta, deadband rad, max speed rad/s)
-TUNE = {"torso_yaw": (0.4, 0.3, 0.035, 2.5), "head_yaw": (0.8, 0.4, 0.03, 4.0),
-        "head_pitch": (0.6, 0.3, 0.03, 3.0), "arm": (1.2, 0.8, 0.02, 7.0),
-        "leg": (0.6, 0.3, 0.03, 5.0), "finger": (1.5, 0.5, 0.04, 9.0)}
+TUNE = {"torso_yaw": (0.4, 0.3, 0.04, 2.5), "head_yaw": (0.7, 0.4, 0.035, 4.0),
+        "head_pitch": (0.5, 0.3, 0.035, 3.0), "arm": (1.2, 0.8, 0.02, 7.0),
+        "wrist": (0.8, 0.5, 0.04, 6.0), "leg": (0.6, 0.3, 0.03, 5.0),
+        "finger": (1.0, 0.5, 0.05, 8.0)}
 
 
 def _tune(name):
@@ -268,18 +387,21 @@ def _tune(name):
         return TUNE["arm"]
     if key in LEG_JOINTS:
         return TUNE["leg"]
-    if key in FINGER_JOINTS:
+    if key in WRIST_JOINTS:
+        return TUNE["wrist"]
+    if key in HAND_JOINTS:
         return TUNE["finger"]
     return TUNE[key]
 
 
 class MirrorSolver:
     """Turns the nearest person's keypoints (+ depth, + finger curls) into robot joints."""
-    LOCK_LOST_S = 0.8          # keep mirroring the same person through short dropouts
-    HOLD_S = 0.5               # hold a limb this long when its keypoints vanish, then relax
+    LOCK_LOST_S = 1.0          # keep mirroring the same person through short dropouts
+    HOLD_S = 1.2               # hold a limb this long when its keypoints vanish, then ease back
+    RELAX = 0.025              # fraction of the way back to neutral per frame (~1.5 s to settle)
 
     def __init__(self):
-        self.q = {n: 0.0 for n in JOINT_NAMES}
+        self.q = {n: NEUTRAL.get(n.split("_", 1)[1], 0.0) for n in JOINT_NAMES}
         self.filters = {n: OneEuro(*_tune(n)[:2]) for n in JOINT_NAMES}
         self.kp_filter = OneEuro(1.5, 0.05)        # image-space keypoint smoothing (pixels)
         self.z_filter = OneEuro(1.0, 0.2)          # per-keypoint depth smoothing (metres)
@@ -290,6 +412,7 @@ class MirrorSolver:
         self.tracking = False
         self.used_depth = False
         self.legs_visible = False
+        self.sideways = False
         self.kp = None              # smoothed keypoints of the mirrored person
         self.z0, self.z0_t = None, 0.0   # filtered chest distance
         self._t = time.time()
@@ -336,12 +459,17 @@ class MirrorSolver:
     def _relax(self, now, names=None):
         for n in names or self.q:
             if now - self.last_seen[n] > self.HOLD_S:
-                target = 0.25 * FINGER_MAX if n.split("_")[-1] in FINGER_JOINTS else 0.0
-                self.q[n] += (target - self.q[n]) * 0.06
+                target = NEUTRAL.get(n.split("_", 1)[1], 0.0)
+                self.q[n] += (target - self.q[n]) * self.RELAX
                 self.filters[n].reset()
 
-    def update(self, people, frame, finger_curls=None):
+    def update(self, people, frame, hand_poses=None):
         now = time.time()
+        h_img, w_img = frame.bgr.shape[:2]
+        for p in people:                     # a keypoint off the image edge is a guess: drop it
+            k = p["kp"]
+            off = (k[:, 0] < 2) | (k[:, 0] > w_img - 3) | (k[:, 1] < 2) | (k[:, 1] > h_img - 3)
+            k[off, 2] = 0.0
         idx = self.pick(people, frame)
         self.target = idx
         if idx is None:
@@ -410,38 +538,78 @@ class MirrorSolver:
             raw["head_yaw"] = -math.atan2(float(d[0]), 0.09)
             raw["head_pitch"] = math.atan2(float(-d[1]), 0.12) * 0.7
 
+        # Turned sideways, left and right keypoints get confused: hold the arms rather than
+        # flail. (Shoulder width in the image vs the person's height.)
+        box = people[idx]["box"]
+        self.sideways = float(np.linalg.norm(xy[LSH] - xy[RSH])) < 0.16 * float(box[3] - box[1])
+
         # arms: person's RIGHT arm drives robot's LEFT arm (mirror), and vice versa
+        arm_now = {}
         for p_side, r_side, s in (("right", "left", -1), ("left", "right", 1)):
             shi, eli, wri = (RSH, REL, RWR) if p_side == "right" else (LSH, LEL, LWR)
+            if self.sideways:
+                # visitor is still here, just turned: hold the arm exactly where it is
+                # (don't let it time out and sag to neutral)
+                for j in ARM_JOINTS + WRIST_JOINTS:
+                    self.last_seen[f"{r_side}_{j}"] = now
+                continue
             if shi not in pts or eli not in pts:
                 continue
             u = B @ _unit(pts[eli] - pts[shi])
-            f = B @ _unit(pts[wri] - pts[eli]) if wri in pts else u.copy()
             u[0] *= s
-            f[0] *= s
             prev = [self.q[f"{r_side}_{j}"] for j in ARM_JOINTS]
-            for j, v in zip(ARM_JOINTS, arm_ik(_unit(u), _unit(f), prev)):
+            if wri in pts:
+                f = B @ _unit(pts[wri] - pts[eli])
+                f[0] *= s
+                ang = arm_ik(_unit(u), _unit(f), prev)
+                names = ARM_JOINTS
+            else:                            # wrist out of view: move the upper arm only, keep the elbow
+                ang = arm_ik(_unit(u), arm_fk(*prev)[1], prev)[:2]
+                names = ARM_JOINTS[:2]
+                for j in ARM_JOINTS[2:] + WRIST_JOINTS:     # ...and keep holding it while tracked
+                    self.last_seen[f"{r_side}_{j}"] = now
+            for j, v in zip(names, ang):
                 raw[f"{r_side}_{j}"] = v
+            arm_now[r_side] = [raw.get(f"{r_side}_{j}", self.q[f"{r_side}_{j}"]) for j in ARM_JOINTS]
 
-        # legs (only when the camera sees knees)
+        # hands: fingers, thumb spread, and the wrist from the palm's orientation
+        if hand_poses and not self.sideways:
+            for p_side, r_side, s in (("right", "left", -1), ("left", "right", 1)):
+                hp = hand_poses.get(p_side)
+                if not hp:
+                    continue
+                for fname, c in hp["curls"].items():
+                    raw[f"{r_side}_{fname}"] = c * FINGER_MAX
+                raw[f"{r_side}_thumb_spread"] = hp["spread"] * 1.2
+                if hp.get("normal") is not None and r_side in arm_now:
+                    n = B @ hp["normal"]
+                    d = B @ hp["dir"]
+                    n[0] *= s
+                    d[0] *= s
+                    Rf = forearm_frame(*arm_now[r_side])
+                    roll, pitch = wrist_ik(Rf.T @ _unit(n), Rf.T @ _unit(d), self.q[f"{r_side}_wrist_roll"])
+                    raw[f"{r_side}_wrist_roll"] = roll
+                    raw[f"{r_side}_wrist_pitch"] = pitch
+
+        # legs: only from clearly-seen, anatomically plausible hips and knees. A seated
+        # visitor's legs are hidden by the desk and the model "invents" them.
         self.legs_visible = False
         for p_side, r_side, s in (("right", "left", -1), ("left", "right", 1)):
             hi, ki, ai = (RHIP, RKNEE, RANK) if p_side == "right" else (LHIP, LKNEE, LANK)
-            if hi not in pts or ki not in pts:
+            if hi not in pts or ki not in pts or min(conf[hi], conf[ki]) < 0.65:
                 continue
+            thigh = pts[ki] - pts[hi]
+            if not (0.25 < np.linalg.norm(thigh) < 0.7) or (B @ thigh)[1] > -0.12:
+                continue                     # wrong length, or the "knee" isn't below the hip
             self.legs_visible = True
-            u = B @ _unit(pts[ki] - pts[hi])
-            f = B @ _unit(pts[ai] - pts[ki]) if ai in pts else u.copy()
+            u = B @ _unit(thigh)
+            ok_shin = ai in pts and conf[ai] >= 0.6 and 0.2 < np.linalg.norm(pts[ai] - pts[ki]) < 0.7
+            f = B @ _unit(pts[ai] - pts[ki]) if ok_shin else u.copy()
             u[0] *= s
             f[0] *= s
             for j, v in zip(LEG_JOINTS, leg_ik(_unit(u), _unit(f))):
                 raw[f"{r_side}_{j}"] = v
 
-        # fingers: person's right hand -> robot's left hand
-        if finger_curls:
-            for p_side, r_side in (("right", "left"), ("left", "right")):
-                for fname, c in finger_curls.get(p_side, {}).items():
-                    raw[f"{r_side}_{fname}"] = c * FINGER_MAX
 
         dt = max(1e-3, now - self._t)
         self._t = now
