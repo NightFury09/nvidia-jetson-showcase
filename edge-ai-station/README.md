@@ -158,6 +158,8 @@ Without the login, the station runs SDXL-Turbo instead, and `setup.sh` prints th
 
 ## Notes for Jetson AGX Orin (JetPack 6)
 
+Full step-by-step guide, from flashing to booth mode: **[AGX_ORIN_SETUP.md](AGX_ORIN_SETUP.md)**.
+
 `setup.sh` picks **`agx64`** on the 64 GB module and **`agx`** on the 32 GB one (from the memory it reads; `./setup.sh check` prints the tier). The full run on an AGX Orin:
 
 ```bash
