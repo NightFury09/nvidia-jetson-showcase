@@ -75,6 +75,8 @@ deps() {
   # MediaPipe (finger tracking) without its opencv-contrib dependency: OpenCV is already here
   "$PY" -m pip install -q --no-deps "mediapipe>=1.2,<2"
   "$PY" -m pip install -q "absl-py>=2" "flatbuffers>=24" sounddevice
+  # torch.onnx.export imports onnxscript on newer PyTorch; without it the NanoOWL engine build fails
+  "$PY" -m pip install -q onnxscript
   # NanoOWL (open-vocabulary detection) + torch2trt, straight from NVIDIA-AI-IOT.
   # torch2trt is only needed for the TensorRT engine; NanoOWL runs without it.
   if ! "$PY" -c "import nanoowl" 2>/dev/null; then
