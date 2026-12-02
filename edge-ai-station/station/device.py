@@ -3,6 +3,7 @@
 Every model choice lives in TIERS below. A tier is chosen from the module name and
 total memory, and any field can be overridden with an environment variable, e.g.
     STATION_TIER=nx  STATION_VLM=qwen2.5vl:3b  STATION_SD=stabilityai/sd-turbo
+Put such lines in edge-ai-station/station.env to make them stick (run.sh and setup.sh read it).
 """
 import os
 import re
@@ -27,6 +28,7 @@ TIERS = {
         "owl_model": "google/owlvit-base-patch32",
         "whisper": "tiny.en",
         "cam": (640, 480, 30),
+        "disk_gb": 15,                      # free space setup.sh needs (models + venv)
     },
     # Orin NX 16 GB
     "nx": {
@@ -41,6 +43,7 @@ TIERS = {
         "owl_model": "google/owlvit-base-patch32",
         "whisper": "base.en",
         "cam": (640, 480, 30),
+        "disk_gb": 20,
     },
     # Jetson AGX Thor (T5000 128 GB / T4000 64 GB), JetPack 7
     "thor": {
@@ -60,20 +63,47 @@ TIERS = {
         "owl_model": "google/owlvit-base-patch32",
         "whisper": "small.en",
         "cam": (848, 480, 30),
+        "disk_gb": 80,
     },
-    # AGX Orin 32 / 64 GB
+    # AGX Orin 32 GB (and Orin Industrial 64 GB if you pin STATION_TIER=agx)
     "agx": {
         "label": "Jetson AGX Orin",
         "memory_mode": "resident",
         "vlm": "qwen2.5vl:7b",
+        # SDXL-Turbo at 2 steps with the full (FP16-safe) SDXL decoder: much sharper than
+        # 1 step + the tiny preview decoder, still ~1-2 s per image. FLUX needs ~34 GB: no fit.
         "sd_model": "stabilityai/sdxl-turbo",
-        "sd_vae": "madebyollin/taesdxl",
+        "sd_vae": "madebyollin/sdxl-vae-fp16-fix",
         "sd_size": 512,
+        "sd_steps": 2,
         "pose_model": "yolo11m-pose",
         "pose_imgsz": 640,
         "owl_model": "google/owlvit-base-patch32",
         "whisper": "base.en",
         "cam": (848, 480, 30),
+        "disk_gb": 40,
+    },
+    # AGX Orin 64 GB
+    "agx64": {
+        "label": "Jetson AGX Orin 64GB",
+        "memory_mode": "resident",
+        "vlm": "qwen2.5vl:7b",
+        # FLUX.1-schnell fits in 64 GB next to the other demos. Orin is ~4x slower than Thor,
+        # so 512 px (not 768) and a 15 s cap; slower than that -> the agx SDXL-Turbo setup.
+        "sd_model": "black-forest-labs/FLUX.1-schnell",
+        "sd_vae": "madebyollin/taef1",
+        "sd_size": 512,
+        "sd_steps": 4,
+        "sd_max_s": 15,
+        "sd_fallback": "stabilityai/sdxl-turbo",
+        "sd_fallback_vae": "madebyollin/sdxl-vae-fp16-fix",
+        "sd_fallback_steps": 2,
+        "pose_model": "yolo11l-pose",
+        "pose_imgsz": 640,
+        "owl_model": "google/owlvit-base-patch32",
+        "whisper": "small.en",
+        "cam": (848, 480, 30),
+        "disk_gb": 80,
     },
 }
 
@@ -85,6 +115,8 @@ ENV_OVERRIDES = {
     "sd_steps": "STATION_SD_STEPS",
     "sd_max_s": "STATION_SD_MAX_S",
     "sd_fallback": "STATION_SD_FALLBACK",
+    "sd_fallback_vae": "STATION_SD_FALLBACK_VAE",
+    "sd_fallback_steps": "STATION_SD_FALLBACK_STEPS",
     "pose_model": "STATION_POSE",
     "whisper": "STATION_WHISPER",
     "memory_mode": "STATION_MEMORY_MODE",
@@ -113,7 +145,8 @@ def pick_tier(model, mem_gb):
     if "thor" in name:          # "NVIDIA Jetson AGX Thor Developer Kit" / "NVIDIA Jetson Thor ..."
         return "thor"
     if "agx" in name or mem_gb > 24:
-        return "agx"
+        # MemTotal reads ~61 GB on the 64 GB module and ~30 GB on the 32 GB one
+        return "agx64" if mem_gb > 48 else "agx"
     if "nx" in name and mem_gb > 12:
         return "nx"
     if mem_gb > 12:

@@ -49,6 +49,17 @@ The chat that built this won't be reachable for a few days. Everything needed to
 5. Double-click **Edge AI Station** on the desktop. `./run.sh logs` shows each model's backend and the FLUX seconds per image.
 6. Update the signage's "~1 s" for Generative AI once Thor's speed is measured (`edge-ai-station/signage/signage.html`, then `render.sh`).
 
+## Jetson AGX Orin (added 2026-12-02, not yet run on the board)
+- Two tiers now: `agx64` (64 GB: FLUX.1-schnell @512, 15 s cap, yolo11l-pose) and `agx` (32 GB: SDXL-Turbo 2 steps + full fp16-fix VAE).
+- `./setup.sh check` now prints the tier, checks free disk against it, warns when not in MAXN, and stops on JetPack 6.0 (CUDA 12.2).
+- `station.env` (gitignored) pins settings for setup.sh, run.sh and the desktop icon, e.g. `STATION_TIER=agx`.
+- Steps: `edge-ai-station/README.md` → "Notes for Jetson AGX Orin". Then record FLUX `ms per image` from `./run.sh logs`.
+
+## Thor status (2026-12-02)
+- First setup ran on the old `edge-ai-station` branch (the GitHub default), so it got SDXL-Turbo and no desktop icon. Fix: `git checkout main && git pull && ./setup.sh`.
+- `setup.sh` now installs `onnxscript` (NanoOWL engine build needed it on newer PyTorch).
+- SSH from the laptop over office Wi-Fi times out (ping works); not solved.
+
 ## Housekeeping
 - On GitHub, set the default branch to `main` (Settings → General).
 - Delete the merged branches when convenient: `edge-ai-station`, `fix-tab-sync`, `desktop-launcher`, `flux-mode`, `depth-calibration`.

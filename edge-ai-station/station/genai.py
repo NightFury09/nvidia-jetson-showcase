@@ -1,7 +1,8 @@
 """Generative AI: text-to-image on the GPU, sized to the board.
 
   Orin Nano / NX   SD-Turbo,      1 step, 512 px, FP16 + tiny VAE    (~0.6 s on Orin Nano)
-  AGX Orin         SDXL-Turbo,    1 step, 512 px, FP16 + tiny VAE
+  AGX Orin 32 GB   SDXL-Turbo,    2 steps, 512 px, FP16 + full SDXL VAE (fp16-fix)
+  AGX Orin 64 GB   FLUX.1-schnell, 4 steps, 512 px, BF16 + tiny VAE  (fallback: the 32 GB setup)
   AGX Thor         FLUX.1-schnell, 4 steps, 768 px, BF16 + tiny VAE  (much higher quality)
 
 If the main model can't load (not downloaded, gated, out of memory) or its warm-up image
@@ -35,6 +36,8 @@ class GenAI:
         self.size = int(prof["sd_size"])
         self.steps = int(prof.get("sd_steps", 1))
         self.max_s = float(prof.get("sd_max_s", 0) or 0)   # 0 = no speed check
+        self.fb_vae = prof.get("sd_fallback_vae")
+        self.fb_steps = int(prof["sd_fallback_steps"]) if prof.get("sd_fallback_steps") else None
         self.model_id = self.wanted
         self.note = ""                  # why we fell back, shown in the UI
         self.pipe = None
@@ -63,13 +66,16 @@ class GenAI:
             if fam == "sd":
                 kw.update(safety_checker=None, requires_safety_checker=False)
         pipe = Pipe.from_pretrained(model_id, torch_dtype=dtype, **kw)
-        tiny = (self.vae_main if model_id == self.wanted and self.vae_main else None) or TINY_VAE[fam]
-        if tiny.lower() != "none":
-            from diffusers import AutoencoderTiny
+        vae = self.vae_for(model_id)
+        if vae.lower() != "none":
+            # "madebyollin/tae*" = tiny preview decoder (fast); anything else = a full
+            # AutoencoderKL, e.g. sdxl-vae-fp16-fix (sharper; plain SDXL VAE overflows in FP16)
+            from diffusers import AutoencoderKL, AutoencoderTiny
+            Vae = AutoencoderTiny if vae.split("/")[-1].lower().startswith("tae") else AutoencoderKL
             try:
-                pipe.vae = AutoencoderTiny.from_pretrained(tiny, torch_dtype=dtype)
-            except Exception as e:  # noqa: BLE001 - full VAE still works, just slower
-                print(f"[genai] tiny VAE {tiny} unavailable ({e}); using the full VAE", flush=True)
+                pipe.vae = Vae.from_pretrained(vae, torch_dtype=dtype)
+            except Exception as e:  # noqa: BLE001 - the model's own VAE still works, just slower
+                print(f"[genai] VAE {vae} unavailable ({e}); using the model's own VAE", flush=True)
         pipe.set_progress_bar_config(disable=True)
         pipe.to("cuda")
         if fam != "flux":
@@ -100,7 +106,7 @@ class GenAI:
             err = str(e)
             name = self.wanted.split('/')[-1]
             if "401" in err or "gated" in err.lower() or "GatedRepo" in type(e).__name__:
-                self.note = f"{name} needs a Hugging Face login (see README: AGX Thor notes)"
+                self.note = f"{name} needs a Hugging Face login (see README: FLUX.1-schnell)"
             elif "out of memory" in err.lower():
                 self.note = f"{name} did not fit in GPU memory"
             elif any(k in err.lower() for k in ("does not appear to have", "not found", "offline", "not cached")):
@@ -122,10 +128,21 @@ class GenAI:
         print("[genai] unloaded", flush=True)
 
     # ------------------------------------------------------------- generating
+    def vae_for(self, model_id):
+        if model_id == self.wanted and self.vae_main:
+            return self.vae_main
+        if model_id == self.fallback and self.fb_vae:
+            return self.fb_vae
+        return TINY_VAE[family(model_id)]
+
     def steps_for(self):
         # turbo/schnell models are distilled: SD(XL)-Turbo is best at 1 step unless the
         # tier asks for more; FLUX.1-schnell is made for 4
-        return self.steps if self.model_id == self.wanted else (4 if family(self.model_id) == "flux" else 1)
+        if self.model_id == self.wanted:
+            return self.steps
+        if self.model_id == self.fallback and self.fb_steps:
+            return self.fb_steps
+        return 4 if family(self.model_id) == "flux" else 1
 
     def size_for(self):
         return self.size if self.model_id == self.wanted else 512

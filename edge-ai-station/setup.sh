@@ -6,10 +6,12 @@
 #   ./setup.sh deps       python venv only
 #   ./setup.sh models     download models + build TensorRT engines only
 # Picks models for the board automatically (station/device.py); override with
-# STATION_TIER=nano|nx|agx|thor. Safe to re-run: finished steps are skipped.
+# STATION_TIER=nano|nx|agx|agx64|thor, on the command line or in station.env (one
+# VAR=value per line; run.sh reads it too). Safe to re-run: finished steps are skipped.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
+[ -f "$HERE/station.env" ] && { set -a; . "$HERE/station.env"; set +a; }
 VENV="$HERE/.venv"
 MODELS="$HERE/models"
 PY="$VENV/bin/python"
@@ -29,6 +31,7 @@ case "$L4T" in
   *) JP="?" ;;
 esac
 # PyTorch with CUDA for this JetPack (override with TORCH_INDEX=..., or drop wheels in ./wheels)
+TORCH_INDEX_SET="${TORCH_INDEX:-}"
 if [ -z "${TORCH_INDEX:-}" ]; then
   case "$CUDA" in
     12.*) TORCH_INDEX="https://pypi.jetson-ai-lab.io/jp6/cu126" ;;          # JetPack 6
@@ -54,9 +57,33 @@ check() {
     || warn "ROS 2 not found: optional (Robot Mirror still works, just no /joint_states topic)"
   lsusb 2>/dev/null | grep -qi '8086:0b' && echo "  camera   : Intel RealSense found" \
     || warn "no RealSense on USB right now (plug a D455 into a USB-3 port; a webcam also works)"
-  local free_gb; free_gb="$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)"
-  echo "  disk     : ${free_gb} GB free (needs ~15 GB on Orin Nano, ~40 GB on AGX Orin, ~80 GB on Thor)"
-  [ "$ok" = 1 ] || { echo; echo "Install the missing packages above, then re-run ./setup.sh"; exit 1; }
+  # tier + disk need come from station/device.py (stdlib only, so the system python works)
+  local tier need
+  tier="$(python3 -c 'from station.device import profile; p=profile(); print(p["tier"], p.get("disk_gb", 40))' 2>/dev/null || echo "? 40")"
+  need="${tier#* }"; tier="${tier%% *}"
+  echo "  tier     : $tier$([ -n "${STATION_TIER:-}" ] && echo ' (pinned by STATION_TIER)')   ->   python3 -m station.device shows every model"
+  local free_gb have; free_gb="$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)"
+  have="$(du -sBG "$MODELS" "$VENV" 2>/dev/null | awk '{s+=$1} END {print s+0}')"   # already downloaded
+  echo "  disk     : ${free_gb} GB free (tier '$tier' needs ~${need} GB; ${have} GB of it already here)"
+  if [ "$((free_gb + have))" -lt "$need" ]; then
+    warn "not enough disk for tier '$tier'. The AGX Orin dev kit's 64 GB eMMC is too small for it:"
+    warn "  clone onto an NVMe SSD, or pin a smaller tier:  echo STATION_TIER=agx >> station.env"
+    ok=0
+  fi
+  # Full speed: MAXN power mode + jetson_clocks (fixed clocks = steady frame rates)
+  local pm; pm="$(nvpmodel -q 2>/dev/null | grep -m1 -oE 'Power Mode: *[A-Za-z0-9_]+' | sed 's/.*: *//' || true)"
+  if [ -n "$pm" ]; then
+    case "$pm" in MAXN*) echo "  power    : $pm" ;;
+      *) warn "power mode is $pm, not MAXN: sudo nvpmodel -m 0 && sudo jetson_clocks (reboot if asked)" ;; esac
+  fi
+  # JetPack 6.0 has CUDA 12.2; the PyTorch wheels need JetPack 6.1/6.2 (CUDA 12.6)
+  if [ "$JP" = 6 ] && [ -z "$TORCH_INDEX_SET" ] && [[ "$CUDA" =~ ^12\.[0-5]$ ]] \
+     && ! ls "$HERE"/wheels/torch-*.whl >/dev/null 2>&1; then
+    warn "CUDA $CUDA (JetPack 6.0): the PyTorch wheels need JetPack 6.2. Upgrade first (NVIDIA's"
+    warn "  'Upgrade JetPack 6.0 to 6.2' guide, or reflash with SDK Manager), then re-run ./setup.sh"
+    ok=0
+  fi
+  [ "$ok" = 1 ] || { echo; echo "Fix the items marked ! above, then re-run ./setup.sh"; exit 1; }
 }
 
 deps() {
@@ -137,15 +164,20 @@ def patterns(m):
                 "tokenizer/*", "tokenizer_2/*", "transformer/*", "vae/*"]
     return ["*.json", "*.txt", "*fp16.safetensors"]
 
-main, vae, fb = "$(get sd_model)", "$(get sd_vae)", "$(get sd_fallback)"
+def vae_patterns(v):           # full VAEs: just the safetensors weights, not the .bin/.ckpt copies
+    return None if v.split("/")[-1].lower().startswith("tae") else ["*.json", "diffusion_pytorch_model.safetensors"]
+
+main, vae, fb, fb_vae = "$(get sd_model)", "$(get sd_vae)", "$(get sd_fallback)", "$(get sd_fallback_vae)"
 ok = True
-for m, v in ((fb, TINY_VAE[family(fb)]) if fb not in ("", "None") else (None, None), (main, vae)):
+fallback = (fb, fb_vae or TINY_VAE[family(fb)]) if fb not in ("", "None") else (None, None)
+for m, v in (fallback, (main, vae)):
     if not m:
         continue
     try:
         snapshot_download(m, allow_patterns=patterns(m))
-        snapshot_download(v)
-        print("  ok:", m)
+        if v and v.lower() != "none":
+            snapshot_download(v, allow_patterns=vae_patterns(v))
+        print("  ok:", m, "+", v or "its own VAE")
     except (GatedRepoError, RepositoryNotFoundError) as e:
         ok = False
         print(f"""

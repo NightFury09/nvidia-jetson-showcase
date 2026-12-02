@@ -1,6 +1,7 @@
 .venv/
 models/
 certs/
+station.env
 *.log
 __pycache__/
 *.engine

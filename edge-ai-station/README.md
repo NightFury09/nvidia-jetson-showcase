@@ -5,7 +5,7 @@ Five on-device AI demos behind one touch screen, on **any NVIDIA Jetson**: Orin 
 | Tab | What visitors do | Runs on |
 |---|---|---|
 | **Ask the Camera** | Hold the button and ask out loud; the camera answers and can narrate the scene | VLM via Ollama + Whisper + Piper |
-| **Generative AI** | Type or say a prompt and get an image in seconds | SD-Turbo / SDXL-Turbo (1 step), FLUX.1-schnell on Thor |
+| **Generative AI** | Type or say a prompt and get an image in seconds | SD-Turbo (Orin Nano/NX), SDXL-Turbo (AGX Orin 32 GB), FLUX.1-schnell (AGX Orin 64 GB, Thor) |
 | **Pose** | Live skeletons for everyone in view | YOLO11-pose on TensorRT |
 | **AI Detect** | Name any object; it is boxed with its distance | NanoOWL (OWL-ViT) + RealSense depth |
 | **Robot Mirror** | A robot copies your arms, wrists, fingers, thumb, legs, torso and head; *Strike the Pose* game | pose + hand tracking + depth → IK → ROS 2 `/joint_states` |
@@ -23,7 +23,8 @@ When nobody touches the screen, it falls back to **Robot Mirror** with a "Wave a
 | Jetson | Orin Nano 8 GB, Orin NX, AGX Orin, or AGX Thor, flashed with **JetPack 6.x** (Orin) or **JetPack 7.x** (Thor) |
 | Camera | **Intel RealSense D455** (D435 also works) on a **USB-3** port. A USB webcam works too; without depth, Robot Mirror runs in 2-D and AI Detect shows no distances. |
 | Display | Monitor or touch screen on the Jetson, logged into the desktop (for the full-screen kiosk) |
-| Network | Internet **during setup only**: ~15 GB of downloads on Orin Nano, ~40 GB on AGX/Thor |
+| Network | Internet **during setup only**: ~15 GB of downloads on Orin Nano, ~40 GB on AGX Orin 32 GB, ~70 GB on AGX Orin 64 GB / Thor |
+| Disk | Free space for those downloads. The AGX Orin dev kit's built-in 64 GB eMMC is **not enough for the 64 GB tier**: use an NVMe SSD (see the AGX Orin notes) |
 | Optional | ROS 2 (Humble on JetPack 6, Jazzy on JetPack 7) for the `/joint_states` topics and RViz. A USB mic or speakerphone and speakers for Ask the Camera. |
 
 ### 2. System packages (once per Jetson)
@@ -46,7 +47,7 @@ On Orin Nano/NX "Super", choose **MAXN SUPER** in the power-mode menu instead of
 ### 3. Get the code and run setup
 
 ```bash
-git clone https://github.com/NightFury09/nvidia-jetson-showcase.git
+git clone -b main https://github.com/NightFury09/nvidia-jetson-showcase.git
 cd nvidia-jetson-showcase/edge-ai-station
 ./setup.sh
 ```
@@ -115,8 +116,9 @@ gsettings set org.gnome.desktop.screensaver lock-enabled false
 |---|---|---|---|---|---|
 | `nano` | Orin Nano 4/8 GB, Orin NX 8 GB | moondream ¹ | SD-Turbo | yolo11s-pose @480 | **swap** |
 | `nx` | Orin NX 16 GB | qwen2.5vl:3b | SD-Turbo | yolo11s-pose | resident |
-| `agx` | AGX Orin 32/64 GB | qwen2.5vl:7b | SDXL-Turbo | yolo11m-pose | resident |
-| `thor` | AGX Thor (T5000 / T4000) | qwen2.5vl:7b | **FLUX.1-schnell** ² | yolo11x-pose | resident |
+| `agx` | AGX Orin 32 GB | qwen2.5vl:7b | SDXL-Turbo, 2 steps, full VAE ³ | yolo11m-pose | resident |
+| `agx64` | AGX Orin 64 GB | qwen2.5vl:7b | **FLUX.1-schnell** @512 ² | yolo11l-pose | resident |
+| `thor` | AGX Thor (T5000 / T4000) | qwen2.5vl:7b | **FLUX.1-schnell** @768 ² | yolo11x-pose | resident |
 
 - **swap:** the VLM and the image model take turns in memory; opening one of those tabs loads it in a few seconds.
 - **resident:** all five demos stay loaded, so tab switches are instant.
@@ -125,20 +127,59 @@ Every tier also runs MediaPipe finger tracking (CPU), NanoOWL and Whisper/Piper.
 
 ¹ Qwen2.5-VL-3B needs ~4.4 GB inside Ollama (its vision graph alone is 1.8 GB), which doesn't fit next to the other demos on 8 GB. Moondream2 needs 1.2 GB and runs fully on the GPU. It's prompted in its raw `Question/Answer` format because its Ollama chat template returns empty answers.
 
-² FLUX.1-schnell is a 12B model, a generation ahead of the Turbo models in image quality (faces, hands, readable text). It runs at 4 steps and 768 px. If it can't load, or its warm-up image takes longer than 8 s, the station switches to **SDXL-Turbo** automatically, and the Generative AI tab says why. You can also try it on AGX Orin 64 GB, where it will be slower:
+² FLUX.1-schnell is a 12B model, a generation ahead of the Turbo models in image quality (faces, hands, readable text). It runs at 4 steps: 768 px on Thor, 512 px on AGX Orin 64 GB. If it can't load, or its warm-up image is too slow (over 8 s on Thor, 15 s on AGX Orin), the station switches to **SDXL-Turbo** automatically, and the Generative AI tab says why. It needs a one-time Hugging Face login (see **FLUX.1-schnell** below).
 
-```bash
-STATION_SD=black-forest-labs/FLUX.1-schnell STATION_SD_STEPS=4 STATION_SD_SIZE=768 STATION_SD_FALLBACK=stabilityai/sdxl-turbo ./run.sh
-```
+³ The Turbo models normally run with a *tiny* preview decoder (TAESD), which is fast but blurs fine detail. AGX Orin has the headroom for the full SDXL decoder ([`sdxl-vae-fp16-fix`](https://huggingface.co/madebyollin/sdxl-vae-fp16-fix), the version that doesn't overflow in FP16) and a second step, which gives visibly sharper images. The same setup is the fallback on `agx64`.
 
-Override any choice:
+Override any choice, for one run or for good:
 
 ```bash
 STATION_TIER=agx ./run.sh
 STATION_VLM=gemma3:12b ./run.sh         # pull it first: ollama pull gemma3:12b
-STATION_POSE=yolo11l-pose ./setup.sh models && STATION_POSE=yolo11l-pose ./run.sh
+STATION_POSE=yolo11x-pose ./setup.sh models && STATION_POSE=yolo11x-pose ./run.sh
 STATION_CAMERA=webcam STATION_WEBCAM=0 ./run.sh
+
+# make it stick (setup.sh, run.sh and the desktop icon all read station.env):
+echo STATION_TIER=agx >> station.env
 ```
+
+### FLUX.1-schnell (AGX Orin 64 GB and Thor)
+
+FLUX.1-schnell is Apache-2.0 but gated, so Hugging Face asks you to accept its terms once:
+
+1. Sign in at huggingface.co and open https://huggingface.co/black-forest-labs/FLUX.1-schnell.
+2. Click **Agree and access repository**.
+3. Run `.venv/bin/hf auth login` with a *read* token.
+4. Run `./setup.sh models`. It downloads ~34 GB (only the parts the station uses).
+
+Without the login, the station runs SDXL-Turbo instead, and `setup.sh` prints these steps.
+
+---
+
+## Notes for Jetson AGX Orin (JetPack 6)
+
+`setup.sh` picks **`agx64`** on the 64 GB module and **`agx`** on the 32 GB one (from the memory it reads; `./setup.sh check` prints the tier). The full run on an AGX Orin:
+
+```bash
+sudo apt update && sudo apt install -y git curl python3-venv python3-pip nvidia-jetpack
+sudo nvpmodel -m 0 && sudo jetson_clocks          # MAXN: 60 W on 64 GB, 40 W on 32 GB
+git clone -b main https://github.com/NightFury09/nvidia-jetson-showcase.git
+cd nvidia-jetson-showcase/edge-ai-station
+./setup.sh check                                  # board, tier, disk, power mode
+./setup.sh
+```
+
+- **JetPack 6.2 (L4T R36.4, CUDA 12.6).** The PyTorch wheels come from `pypi.jetson-ai-lab.io/jp6/cu126` and need CUDA 12.6. On JetPack 6.0 (CUDA 12.2) `setup.sh check` stops and says so: upgrade with NVIDIA's *JetPack 6.0 → 6.2* apt steps, or reflash with SDK Manager. Check with `cat /etc/nv_tegra_release` (R36 revision 4.x = 6.1/6.2).
+- **Disk: use an NVMe SSD on the 64 GB tier.** The dev kit's built-in eMMC is 64 GB, and JetPack already uses ~25 GB of it; `agx64` needs ~80 GB free (FLUX alone is ~34 GB). Either:
+  - put an NVMe SSD in the M.2 slot, format and mount it (e.g. at `/ssd`), and clone the repo there: everything (venv, models, Hugging Face cache) lives under `edge-ai-station/`, or
+  - stay on the eMMC with the 32 GB setup: `echo STATION_TIER=agx >> station.env` (needs ~40 GB).
+
+  `setup.sh check` compares the free space with what the tier needs and stops early if it won't fit.
+- **Power mode.** `setup.sh check` warns when the board isn't in MAXN. `sudo nvpmodel -m 0` may ask to reboot; `jetson_clocks` does not survive a reboot, so in booth mode add it to the autostart (or run it by hand after power-on).
+- **Image speed on AGX Orin 64 GB:** FLUX at 4 steps and 512 px is expected to take roughly 6–12 s per image (an estimate until it's measured; `./run.sh logs` prints `ms per image` at startup). Over 15 s, the station switches to SDXL-Turbo (2 steps, full VAE) by itself. To force the faster model for a busy show: `echo STATION_TIER=agx >> station.env`. To allow FLUX more time: `STATION_SD_MAX_S=30`.
+- **TensorRT 10.3** builds every engine (pose and the NanoOWL encoder), so AI Detect and Pose run on TensorRT, as on Orin Nano.
+- **ROS 2:** Humble (`sudo apt install ros-humble-ros-base` after adding the ROS 2 apt repository). `run.sh` sources it automatically.
+- **DLA:** AGX Orin has two DLA cores; the station doesn't use them yet (everything runs on the GPU).
 
 ---
 
@@ -153,13 +194,7 @@ STATION_CAMERA=webcam STATION_WEBCAM=0 ./run.sh
 - **Ollama:** the installer prints "Unsupported JetPack version" on JetPack 7. That message is harmless: its CUDA 13 backend runs on Thor's GPU. Check with `ollama ps` while Ask the Camera is open; it should say `100% GPU`.
   - Some people see `qwen2.5vl` crash after many requests on Thor. The station reloads the model and retries automatically.
   - If it keeps happening, switch models: `STATION_VLM=gemma3:12b`.
-- **FLUX.1-schnell needs a one-time Hugging Face login.** It's Apache-2.0, but gated, so Hugging Face only asks you to accept its terms.
-  1. Sign in at huggingface.co and open https://huggingface.co/black-forest-labs/FLUX.1-schnell.
-  2. Click **Agree and access repository**.
-  3. Run `.venv/bin/hf auth login` with a *read* token.
-  4. Run `./setup.sh models`. It downloads ~34 GB (only the parts the station uses).
-
-  Without the login, the station runs SDXL-Turbo instead, and `setup.sh` prints these steps.
+- **FLUX.1-schnell needs a one-time Hugging Face login:** see [FLUX.1-schnell](#flux1-schnell-agx-orin-64-gb-and-thor).
 - **Image speed on Thor:** the setting is FLUX at 4 steps and 768 px, with an 8 s cap before falling back. This is an estimate until it's measured on the device; `./run.sh logs` prints `ms per image` at startup. To trade quality for speed, use `STATION_SD_SIZE=512`.
 - **ROS 2:** Jazzy (`sudo apt install ros-jazzy-ros-base`). `run.sh` sources it automatically.
 - Thor has no DLA; everything runs on the GPU, and the 14 CPU cores handle finger tracking and speech.
@@ -182,9 +217,10 @@ A booth at a trade show is commercial use. Read each licence and decide with who
 
 | Model | Used by | Licence |
 |---|---|---|
-| FLUX.1-schnell | Generative AI on `thor` | Apache-2.0 |
-| SD-Turbo / SDXL-Turbo | Generative AI on `nano` / `nx` / `agx`; fallback on `thor` | Stability AI Community License: free for research, non-commercial and *limited* commercial use; organisations above Stability's revenue threshold need an Enterprise licence |
-| Qwen2.5-VL-7B | Ask the Camera on `agx` / `thor` | Apache-2.0 |
+| FLUX.1-schnell | Generative AI on `agx64` / `thor` | Apache-2.0 |
+| SD-Turbo / SDXL-Turbo | Generative AI on `nano` / `nx` / `agx`; fallback on `agx64` / `thor` | Stability AI Community License: free for research, non-commercial and *limited* commercial use; organisations above Stability's revenue threshold need an Enterprise licence |
+| sdxl-vae-fp16-fix | Image decoder on `agx` / `agx64` | MIT |
+| Qwen2.5-VL-7B | Ask the Camera on `agx` / `agx64` / `thor` | Apache-2.0 |
 | Qwen2.5-VL-3B | Ask the Camera on `nx` | Qwen Research License: research and evaluation only; commercial use needs a licence from Alibaba Cloud |
 | moondream2 | Ask the Camera on `nano` | Apache-2.0 |
 | YOLO11-pose (Ultralytics) | Pose, Robot Mirror | AGPL-3.0 (fine for this open-source repo; closed-source use needs an Ultralytics licence) |

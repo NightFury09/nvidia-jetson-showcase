@@ -11,11 +11,13 @@
 #   ./run.sh autostart  start station + kiosk automatically at desktop login (booth mode)
 #   ./run.sh ollama     make sure the Ollama server is up (used by setup.sh)
 #   ./run.sh rviz       show the Robot Mirror robot in RViz (ROS 2)
-# Env: STATION_PORT (8020) STATION_TIER (nano|nx|agx) STATION_CAMERA (auto|realsense|webcam|test)
+# Env: STATION_PORT (8020) STATION_TIER (nano|nx|agx|agx64|thor) STATION_CAMERA (auto|realsense|webcam|test)
 #      STATION_HTTPS=1 serve HTTPS with a self-signed cert (needed for the mic on other devices)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
+# Persistent settings (e.g. STATION_TIER=agx): one VAR=value per line; the desktop icon uses them too
+[ -f "$HERE/station.env" ] && { set -a; . "$HERE/station.env"; set +a; }
 PORT="${STATION_PORT:-8020}"
 PY="$HERE/.venv/bin/python"
 LOG="$HERE/station.log"
